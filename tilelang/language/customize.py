@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from tilelang._typing import ShapeType, DType, BufferLikeType
+from tvm import DataType
 import tilelang.language as T
 from tvm import arith
 from tvm.tirx import PrimExpr, Buffer, op
@@ -74,20 +75,41 @@ def reshape(src: Buffer, shape: ShapeType) -> Buffer:
     return T.Tensor(shape, src.dtype, src.data)
 
 
-def view(src: Buffer, shape: ShapeType | None = None, dtype: DType | None = None) -> Buffer:
-    """Return a Tensor view of the input buffer with an optional new shape and dtype.
+def view(
+    src: Buffer,
+    shape: ShapeType | None = None,
+    dtype: DType | None = None,
+    offset: int | PrimExpr = 0,
+) -> Buffer:
+    """Return a view of ``src``: same storage, optionally new shape/dtype/start.
 
-    If `shape` is None the source buffer's shape is used; if `dtype` is None the source buffer's dtype is used. The returned buffer shares the same underlying data as `src` (no copy).
+    ``shape``/``dtype`` default to the source's.  ``offset`` is where the view
+    begins inside ``src``, counted in **elements of the view's own dtype** (the
+    same unit ``T.Buffer(elem_offset=...)`` uses), and defaults to 0.  The
+    storage scope is inherited from ``src`` -- a view never allocates and never
+    changes which memory space it lives in, so it is not something the caller
+    should have to restate.
+
+    The check is ``offset + view size <= source size`` in bits.  A view may cover
+    the source exactly (a pure reinterpretation) or just a slice of it; what it
+    may not do is run past the end, which is how a mis-sized alias would silently
+    land on a neighbour.
     """
     if shape is None:
         shape = src.shape
     if dtype is None:
         dtype = src.dtype
-    bits, src_bits = bits_product(shape, dtype), bits_product(src.shape, src.dtype)
-    assert prim_expr_equal(bits, src_bits) or arith.Analyzer().can_prove_equal(bits, src_bits), (
-        f"T.reshape/view shape check failed. {bits_product(shape, dtype)}, {bits_product(src.shape, src.dtype)}"
+    bits = bits_product(shape, dtype)
+    src_bits = bits_product(src.shape, src.dtype)
+    ana = arith.Analyzer()
+    end_bits = offset * DataType(dtype).bits + bits
+    fits = (prim_expr_equal(end_bits, src_bits) or ana.can_prove_equal(end_bits, src_bits)
+            or ana.can_prove(end_bits <= src_bits))
+    assert fits, (
+        f"T.view does not fit in the source: offset {offset} + view {bits} bits "
+        f"exceeds source {src_bits} bits"
     )
-    return T.Tensor(shape, dtype, src.data)
+    return T.Tensor(shape, dtype, data=src.data, elem_offset=offset, scope=src.scope())
 
 
 def loop_break() -> PrimExpr:

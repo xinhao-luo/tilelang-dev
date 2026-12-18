@@ -608,4 +608,27 @@ TL_DEVICE void prefetch_tma_descriptor(const CUtensorMap &descriptor) {
 #endif
 }
 
+// Acquire fence for a TensorMap that lives in *mutable global memory* and was
+// written through the generic proxy (e.g. by a preceding device kernel).
+// It orders those generic-proxy writes before this CTA's tensormap-proxy
+// reads.  This is NOT interchangeable with `prefetch_tma_descriptor`, which
+// only warms the cache and carries no cross-proxy visibility guarantee, and it
+// is meaningless for a `__grid_constant__` descriptor passed by value (there is
+// no descriptor memory write to order against).
+// Mirrors FlashInfer flashkda_bf16_fused_m128.cu:610-616.
+template <int kSizeBytes = 128, bool kDependentFalse = false>
+TL_DEVICE void fence_proxy_tensormap_acquire(const CUtensorMap &descriptor) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  static_assert(kSizeBytes == 128,
+                "TensorMap acquire fence size must be 128 bytes");
+  uint64_t gmem_int_desc = reinterpret_cast<uint64_t>(&descriptor);
+  asm volatile("fence.proxy.tensormap::generic.acquire.sys [%0], 128;" ::"l"(
+                   gmem_int_desc)
+               : "memory");
+#else
+  static_assert(kDependentFalse,
+                "tl::fence_proxy_tensormap_acquire requires sm_90 or later");
+#endif
+}
+
 } // namespace tl

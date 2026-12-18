@@ -752,7 +752,7 @@ template <int y = 1, typename T> TL_DEVICE T pow_of_int(T x) {
 // Thread partial barrier synchronization
 // https://docs.nvidia.com/cuda/parallel-thread-execution/#memory-consistency-model
 TL_DEVICE void __sync_thread_partial(int barrier_id = 0, int thread_count = 0) {
-  asm volatile("bar.sync %0, %1;" : : "r"(barrier_id), "r"(thread_count));
+  asm volatile("bar.sync %0, %1;" : : "r"(barrier_id), "r"(thread_count) : "memory");
 }
 
 // CTA named barrier one-sided arrive (bar.arrive).
@@ -761,7 +761,7 @@ TL_DEVICE void __sync_thread_partial(int barrier_id = 0, int thread_count = 0) {
 // without blocking, while the other waits with bar.sync /
 // __sync_thread_partial.
 TL_DEVICE void __named_barrier_arrive(int barrier_id, int thread_count) {
-  asm volatile("bar.arrive %0, %1;" : : "r"(barrier_id), "r"(thread_count));
+  asm volatile("bar.arrive %0, %1;" : : "r"(barrier_id), "r"(thread_count) : "memory");
 }
 
 template <int layout_type = 0, int leading_byte_offset = 0,

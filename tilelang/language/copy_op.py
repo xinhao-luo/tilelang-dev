@@ -59,6 +59,8 @@ def copy(
     disable_tma: bool = False,
     eviction_policy: Literal["evict_normal", "evict_first", "evict_last"] | None = None,
     prefer_instruction: str | None = None,
+    tmem_atom: Literal["32dp32b", "16dp64b", "16dp128b", "16dp256b"] | None = None,
+    tmem_fence: bool | None = None,
     annotations: dict | None = None,
     loop_layout: Any | None = None,
 ) -> tirx.PrimExpr | tirx.Stmt:
@@ -75,6 +77,16 @@ def copy(
             "sync". For "tma", T.copy keeps synchronous copy semantics; global -> shared copies
             lower through TMA with an automatically allocated barrier and wait when constraints
             are satisfied.
+        tmem_atom (Optional[str], keyword-only): for a TMEM<->fragment copy, which
+            tcgen05 atom shapes the register Fragment -- one of "32dp32b" (the
+            default), "16dp64b", "16dp128b", "16dp256b". The atom fixes the
+            lane->element map of the fragment, so a consumer that needs a
+            particular map (e.g. writing the result back transposed with
+            stmatrix.trans) selects it here.
+        tmem_fence (Optional[bool], keyword-only): for a TMEM<->fragment copy, emit a
+            per-issue `tcgen05.wait::{ld,st}` after every tcgen05_ld/st. Defaults to
+            False: a kernel that places one `fence_view_async_tmem_{load,store}` after
+            the whole loop does not want a fence per issue.
         annotations (Optional[dict], keyword-only): Additional annotations dict. If provided,
             coalesced_width, disable_tma, eviction_policy, and prefer_instruction can also
             be specified here.
@@ -130,8 +142,14 @@ def copy(
         ann["eviction_policy"] = eviction_policy_map[eviction_policy]
     if "prefer_instruction" not in ann and prefer_instruction is not None:
         ann["prefer_instruction"] = prefer_instruction
+    if "tmem_atom" not in ann and tmem_atom is not None:
+        ann["tmem_atom"] = tmem_atom
+    if "tmem_fence" not in ann and tmem_fence is not None:
+        ann["tmem_fence"] = tmem_fence
     if isinstance(ann.get("prefer_instruction"), str):
         ann["prefer_instruction"] = tirx.StringImm(ann["prefer_instruction"])
+    if isinstance(ann.get("tmem_atom"), str):
+        ann["tmem_atom"] = tirx.StringImm(ann["tmem_atom"])
 
     # Parallel loop layout hint (Fragment). Mirrors T.Parallel(loop_layout=...)
     if loop_layout is not None and "parallel_loop_layout" not in ann:
@@ -244,6 +262,7 @@ def tma_copy(
     barrier=None,
     leader_scope_threads: int | None = None,
     eviction_policy: Literal["evict_normal", "evict_first", "evict_last"] | None = None,
+    l2_promotion: Literal["none", "64B", "128B", "256B"] | None = None,
     annotations: dict | None = None,
 ) -> tirx.PrimExpr | tirx.Stmt:
     """TMA copy with user-managed synchronization.
@@ -313,6 +332,10 @@ def tma_copy(
         eviction_policy_map = {"evict_normal": 0, "evict_first": 1, "evict_last": 2}
         ann["eviction_policy"] = eviction_policy_map[eviction_policy]
 
+    if "l2_promotion" not in ann and l2_promotion is not None:
+        l2_promo_map = {"none": 0, "64B": 64, "128B": 128, "256B": 256}
+        ann["l2_promotion"] = l2_promo_map[l2_promotion]
+
     return tirx.call_intrin("handle", tirx.op.Op.get("tl.tileop.tma_copy"), src, dst, annotations=ann if ann else None)
 
 
@@ -334,43 +357,54 @@ _TMA_SUPPORTED_DTYPES = frozenset(
 
 def tma_gather4(
     src: tirx.Buffer,
-    dst: tirx.Buffer,
+    dst: BufferLikeType,
     col: tirx.PrimExpr,
     rows,
     *,
     barrier,
     swizzle=None,
     eviction_policy: Literal["evict_normal", "evict_first", "evict_last"] | None = None,
+    use_2cta: bool = False,
+    l2_promotion: Literal["none", "64B", "128B", "256B"] | None = None,
 ):
     """Issue a TMA tile::gather4 load (sm_100a, Blackwell).
 
-    Loads four arbitrary rows of a 2D global tensor ``src`` into a 2D shared
-    tile ``dst`` of shape ``(4, K_box)``. The CUtensorMap descriptor (dtype +
-    swizzle) is built by the compiler from buffer + layout info.
-
-    Caller must wrap this with ``T.shuffle_elect`` and pair it with
-    ``T.mbarrier_expect_tx`` (use :func:`tma_gather4_bytes`) before, and
-    ``barrier_arrive`` / ``mbarrier_wait_parity`` after.
-
-    The ``swizzle`` kwarg is deprecated; mark the shared tile via
-    ``T.annotate_layout`` for non-default swizzle.
+    Loads four arbitrary rows of a 2D global tensor ``src`` into a shared tile
+    ``dst`` — either a 2D shared Buffer of shape ``(4, K_box)`` or a sliced
+    BufferRegion (e.g. ``kv_smem[st, c, row:row+4, :]``) whose trailing two
+    extents are ``(4, K_box)`` and leading extents are 1.
     """
     if not isinstance(src, tirx.Buffer):
         raise TypeError("tma_gather4 src must be a tirx.Buffer (global)")
-    if not isinstance(dst, tirx.Buffer):
-        raise TypeError("tma_gather4 dst must be a tirx.Buffer (shared)")
+    if isinstance(dst, tirx.Buffer):
+        dst_buf = dst
+        dst_extents = list(dst.shape)
+        dst_region = to_buffer_region(dst, access_type="w", extents=dst_extents)
+    elif isinstance(dst, tirx.BufferRegion):
+        dst_buf = dst.buffer
+        dst_extents = [r.extent for r in dst.region]
+        dst_region = dst
+    else:
+        raise TypeError("tma_gather4 dst must be a shared tirx.Buffer or BufferRegion")
+
     if src.scope() != "global":
         raise ValueError(f"tma_gather4 src must be a global buffer, got scope={src.scope()}")
-    if dst.scope() not in ("shared", "shared.dyn"):
-        raise ValueError(f"tma_gather4 dst must be a shared buffer, got scope={dst.scope()}")
+    if dst_buf.scope() not in ("shared", "shared.dyn"):
+        raise ValueError(f"tma_gather4 dst must be a shared buffer, got scope={dst_buf.scope()}")
     if len(src.shape) != 2:
         raise ValueError(f"tma_gather4 expects rank-2 global buffer, got {len(src.shape)}")
-    if len(dst.shape) != 2:
-        raise ValueError(f"tma_gather4 expects rank-2 shared buffer (4 x K_box), got {len(dst.shape)}")
-    if src.dtype != dst.dtype:
-        raise ValueError(f"tma_gather4 dtype mismatch: src={src.dtype}, dst={dst.dtype}")
-    if not (isinstance(dst.shape[0], int) and dst.shape[0] == 4) and not (hasattr(dst.shape[0], "value") and int(dst.shape[0].value) == 4):
-        raise ValueError(f"tma_gather4 shared tile leading dim must be 4, got {dst.shape[0]}")
+    if len(dst_extents) < 2:
+        raise ValueError(f"tma_gather4 expects shared buffer/region of rank >= 2, got {len(dst_extents)}")
+    if src.dtype != dst_buf.dtype:
+        raise ValueError(f"tma_gather4 dtype mismatch: src={src.dtype}, dst={dst_buf.dtype}")
+    for i, ext in enumerate(dst_extents[:-2]):
+        v = int(ext.value) if hasattr(ext, "value") else ext
+        if v != 1:
+            raise ValueError(f"tma_gather4 leading shared slice dim {i} must have extent 1, got {ext}")
+    row_ext = dst_extents[-2]
+    row_val = int(row_ext.value) if hasattr(row_ext, "value") else row_ext
+    if row_val != 4:
+        raise ValueError(f"tma_gather4 shared tile row extent must be 4, got {row_ext}")
     if src.strides:
         inner = src.strides[1]
         if not ((isinstance(inner, int) and inner == 1) or (hasattr(inner, "value") and int(inner.value) == 1)):
@@ -396,9 +430,8 @@ def tma_gather4(
 
     # Matching (4, K_box) extents satisfy CopyNode's shape check; the actual
     # access pattern lives in the gather4_rows / gather4_col annotations.
-    K_box = dst.shape[1]
+    K_box = dst_extents[-1]
     src_region = to_buffer_region(src, access_type="r", extents=[4, K_box])
-    dst_region = to_buffer_region(dst, access_type="w", extents=[4, K_box])
 
     ann = {
         "is_gather4": True,
@@ -407,6 +440,11 @@ def tma_gather4(
         "barrier": bar_load,
         "eviction_policy": ep,
     }
+    if use_2cta:
+        ann["use_2cta"] = 1
+    if l2_promotion is not None:
+        l2_promo_map = {"none": 0, "64B": 64, "128B": 128, "256B": 256}
+        ann["l2_promotion"] = l2_promo_map[l2_promotion]
     return tirx.call_intrin(
         "handle",
         tirx.op.Op.get("tl.tileop.copy"),
@@ -431,37 +469,54 @@ def tma_gather4_bytes(K_box, dtype: str) -> int:
 
 
 def tma_scatter4(
-    src: tirx.Buffer,
+    src: tirx.Buffer | tirx.BufferRegion,
     dst: tirx.Buffer,
-    col: tirx.PrimExpr,
+    col,
     rows,
     *,
     swizzle=None,
     eviction_policy: Literal["evict_normal", "evict_first", "evict_last"] | None = None,
+    l2_promotion: Literal["none", "64B", "128B", "256B"] | int | None = None,
 ):
     """Issue a TMA tile::scatter4 store (sm_100a, Blackwell).
 
-    Stores a 2D shared tile of shape ``(4, K_box)`` to four arbitrary rows of
-    a 2D global tensor ``dst``. Caller is responsible for ``tma_store_arrive``
-    / ``tma_store_wait`` and the ``T.shuffle_elect`` guard. See
-    :func:`tma_gather4` for descriptor / swizzle inference details.
+    Stores a 2D shared tile (or sliced shared ``BufferRegion`` with trailing
+    extent ``(4, K_box)``) to four arbitrary rows of a 2D global tensor ``dst``.
+    Caller is responsible for ``tma_store_arrive`` / ``tma_store_wait`` and the
+    ``T.shuffle_elect`` guard. See :func:`tma_gather4` for details.
     """
-    if not isinstance(src, tirx.Buffer):
-        raise TypeError("tma_scatter4 src must be a tirx.Buffer (shared)")
+    if isinstance(src, tirx.BufferRegion):
+        src_buf = src.buffer
+        src_region_in = src
+    elif isinstance(src, tirx.Buffer):
+        src_buf = src
+        src_region_in = None
+    else:
+        raise TypeError("tma_scatter4 src must be a tirx.Buffer or tirx.BufferRegion (shared)")
     if not isinstance(dst, tirx.Buffer):
         raise TypeError("tma_scatter4 dst must be a tirx.Buffer (global)")
-    if src.scope() not in ("shared", "shared.dyn"):
-        raise ValueError(f"tma_scatter4 src must be a shared buffer, got scope={src.scope()}")
+    if src_buf.scope() not in ("shared", "shared.dyn"):
+        raise ValueError(f"tma_scatter4 src must be a shared buffer, got scope={src_buf.scope()}")
     if dst.scope() != "global":
         raise ValueError(f"tma_scatter4 dst must be a global buffer, got scope={dst.scope()}")
-    if len(src.shape) != 2:
-        raise ValueError(f"tma_scatter4 expects rank-2 shared buffer (4 x K_box), got {len(src.shape)}")
+    if len(src_buf.shape) < 2:
+        raise ValueError(f"tma_scatter4 expects rank>=2 shared buffer (..., 4, K_box), got {len(src_buf.shape)}")
     if len(dst.shape) != 2:
         raise ValueError(f"tma_scatter4 expects rank-2 global buffer, got {len(dst.shape)}")
-    if src.dtype != dst.dtype:
-        raise ValueError(f"tma_scatter4 dtype mismatch: src={src.dtype}, dst={dst.dtype}")
-    if not (isinstance(src.shape[0], int) and src.shape[0] == 4) and not (hasattr(src.shape[0], "value") and int(src.shape[0].value) == 4):
-        raise ValueError(f"tma_scatter4 shared tile leading dim must be 4, got {src.shape[0]}")
+    if src_buf.dtype != dst.dtype:
+        raise ValueError(f"tma_scatter4 dtype mismatch: src={src_buf.dtype}, dst={dst.dtype}")
+    if src_region_in is not None:
+        s_row_ext = src_region_in.region[-2].extent
+        K_box = src_region_in.region[-1].extent
+        src_region = src_region_in
+    else:
+        if len(src_buf.shape) != 2:
+            raise ValueError(f"tma_scatter4 expects rank-2 shared buffer when unsliced, got {len(src_buf.shape)}")
+        s_row_ext = src_buf.shape[0]
+        K_box = src_buf.shape[1]
+        src_region = to_buffer_region(src_buf, access_type="r", extents=[4, K_box])
+    if not (isinstance(s_row_ext, int) and s_row_ext == 4) and not (hasattr(s_row_ext, "value") and int(s_row_ext.value) == 4):
+        raise ValueError(f"tma_scatter4 shared tile row extent must be 4, got {s_row_ext}")
     if dst.strides:
         inner = dst.strides[1]
         if not ((isinstance(inner, int) and inner == 1) or (hasattr(inner, "value") and int(inner.value) == 1)):
@@ -481,8 +536,6 @@ def tma_scatter4(
     eviction_policy_map = {"evict_normal": 0, "evict_first": 1, "evict_last": 2}
     ep = 0 if eviction_policy is None else eviction_policy_map[eviction_policy]
 
-    K_box = src.shape[1]
-    src_region = to_buffer_region(src, access_type="r", extents=[4, K_box])
     dst_region = to_buffer_region(dst, access_type="w", extents=[4, K_box])
 
     ann = {
@@ -491,6 +544,8 @@ def tma_scatter4(
         "gather4_col": col,
         "eviction_policy": ep,
     }
+    if l2_promotion is not None:
+        ann["l2_promotion"] = _parse_l2_promotion(l2_promotion)
     return tirx.call_intrin(
         "handle",
         tirx.op.Op.get("tl.tileop.copy"),

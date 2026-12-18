@@ -9,7 +9,13 @@
 #include <tvm/runtime/logging.h>
 
 #include "cuda/stubs/cuda.h"
+#include <tvm/runtime/device_api.h>
+
+#include <array>
 #include <cstdint>
+#include <cstring>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <vector>
 
@@ -932,6 +938,115 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 
         *ret = static_cast<int>(result);
       });
+}
+
+// ---------------------------------------------------------------------------
+// TensorMap published to mutable *global* memory and passed to the kernel by
+// pointer (FlashInfer-style), so the kernel can order it with
+// `fence.proxy.tensormap::generic.acquire`.
+//
+// Scope (deliberate): single stream, single device per slot.  Cross-stream
+// concurrency and CUDA graph capture are out of scope for this path.
+//
+// Ordering: this is NOT a stream-ordered async publish.  The host->device copy
+// is followed by StreamSync, i.e. the copy *completes* and only then does the
+// caller continue on to launch the kernel.  That is what makes the published
+// bytes visible; the kernel's acquire fence then orders them for the tensormap
+// proxy.
+//
+// Storage is *persistent* for the process: one 128-byte device allocation per
+// slot, kept alive so the descriptor survives across launches.  A publish
+// happens only when the freshly encoded bytes differ from what was last
+// published, so a steady-state call issues no copy at all.
+namespace {
+
+struct TensorMapDeviceSlot {
+  void *device_ptr = nullptr;
+  int device_id = -1;
+  std::array<uint8_t, sizeof(CUtensorMap)> published{};
+  bool valid = false;
+};
+
+std::mutex &TensorMapSlotMutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::map<int64_t, TensorMapDeviceSlot> &TensorMapSlots() {
+  static std::map<int64_t, TensorMapDeviceSlot> slots;
+  return slots;
+}
+
+// Number of host->device publishes performed.  Verification hook: it must stop
+// increasing once the descriptors are prepared and the inputs stop changing.
+int64_t &TensorMapPublishCount() {
+  static int64_t count = 0;
+  return count;
+}
+
+} // namespace
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  namespace refl = reflection;
+  refl::GlobalDef().def_packed(
+      tl::tvm_tensormap_publish_device, [](PackedArgs args, Any *ret) {
+        ICHECK_EQ(args.size(), 2)
+            << tl::tvm_tensormap_publish_device
+            << " expects (host_descriptor, slot_index)";
+        void *host_map = args[0].cast<void *>();
+        const int64_t slot = args[1].cast<int64_t>();
+        ICHECK(host_map != nullptr) << "null host TensorMap";
+
+        CUdevice cu_dev = 0;
+        CUresult dev_result = cuCtxGetDevice(&cu_dev);
+        ICHECK(dev_result == CUDA_SUCCESS)
+            << "cuCtxGetDevice failed while publishing a TensorMap: "
+            << CudaResultToString(dev_result);
+        const int device_id = static_cast<int>(cu_dev);
+        Device dev{kDLCUDA, device_id};
+
+        std::lock_guard<std::mutex> lock(TensorMapSlotMutex());
+        TensorMapDeviceSlot &entry = TensorMapSlots()[slot];
+        if (entry.device_ptr == nullptr || entry.device_id != device_id) {
+          // A TensorMap in global memory must be 128-byte aligned.
+          entry.device_ptr = runtime::DeviceAPI::Get(dev)->AllocDataSpace(
+              dev, sizeof(CUtensorMap), 128, DLDataType{kDLUInt, 8, 1});
+          entry.device_id = device_id;
+          entry.valid = false;
+        }
+
+        const uint8_t *bytes = static_cast<const uint8_t *>(host_map);
+        if (!entry.valid ||
+            std::memcmp(entry.published.data(), bytes, sizeof(CUtensorMap)) !=
+                0) {
+          int64_t nbytes = static_cast<int64_t>(sizeof(CUtensorMap));
+          DLTensor from{};
+          from.data = host_map;
+          from.device = Device{kDLCPU, 0};
+          from.ndim = 1;
+          from.dtype = DLDataType{kDLUInt, 8, 1};
+          from.shape = &nbytes;
+          DLTensor to{};
+          to.data = entry.device_ptr;
+          to.device = dev;
+          to.ndim = 1;
+          to.dtype = DLDataType{kDLUInt, 8, 1};
+          to.shape = &nbytes;
+          runtime::DeviceAPI::Get(dev)->CopyDataFromTo(&from, &to,
+                                                       /*stream=*/nullptr);
+          runtime::DeviceAPI::Get(dev)->StreamSync(dev, nullptr);
+          std::memcpy(entry.published.data(), bytes, sizeof(CUtensorMap));
+          entry.valid = true;
+          ++TensorMapPublishCount();
+        }
+        *ret = entry.device_ptr;
+      });
+  refl::GlobalDef().def_packed(tl::tvm_tensormap_publish_count,
+                               [](PackedArgs args, Any *ret) {
+                                 std::lock_guard<std::mutex> lock(
+                                     TensorMapSlotMutex());
+                                 *ret = TensorMapPublishCount();
+                               });
 }
 
 } // namespace tl

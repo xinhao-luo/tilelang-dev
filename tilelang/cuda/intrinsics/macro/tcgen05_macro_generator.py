@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 from dataclasses import dataclass
 import tilelang.language as T
 from .mma_macro_generator import TensorCoreIntrinEmitter as MMAIntrinEmitter
@@ -9,7 +10,7 @@ from ..layout.mma_sm100_layout import (
     validate_tcgen05_ts_instruction,
 )
 from tvm import DataType
-from tvm.tirx import PrimExpr, Buffer, Var, BufferLoad, BufferRegion, handle_add_byte_offset
+from tvm.tirx import PrimExpr, Buffer, Var, BufferLoad, BufferRegion, IntImm, handle_add_byte_offset
 from tilelang import tvm as tvm
 from tilelang import _ffi_api
 from tilelang.language.dtypes import get_tvm_dtype
@@ -160,19 +161,54 @@ def compute_umma_descriptor(tl_layout, buffer, transposed: bool, micro_size_k: i
     # Restrict the (possibly hierarchical, swizzle-split) element-space layout to
     # the operand's slice; the descriptor is built from the buffer base and
     # advanced to the slice origin by this offset (warp-uniform).
+    # Physical tiling vs logical operand extents.
+    #
+    # The descriptor built below carries only LBO/SBO/swizzle -- it has no shape
+    # field; the operand's M/N/K live in the MMA *instruction* descriptor, which
+    # this function never touches (the emitter derives it from its own
+    # configuration). So the two must be read from different places: the tiling
+    # from the buffer's physical layout, the extents from the operand Region.
+    #
+    # ``cute.restrict`` conflates them: it reshapes each mode to its Region
+    # extent, and that reshape is a CuTe composition, defined only when the
+    # extent tiles the mode cleanly. A legal operand need not satisfy that --
+    # FlashKDA reads N=160 out of a buffer tiled in 64-wide panels (2.5 panels).
+    # ``restrict_for_descriptor`` keeps the origin, reshapes where it can, and
+    # falls back to a mode's physical layout where it cannot, reporting which.
     tile = composed_elem.layout
     slice_byte_offset = 0
+    widened_modes = ()
+    logical_extents = None
     if region is not None:
-        slice_off_elems, tile = cute.restrict(composed_elem.layout, region)
+        slice_off_elems, tile, widened_modes = cute.restrict_for_descriptor(composed_elem.layout, region)
         slice_byte_offset = slice_off_elems * elem_bits // 8
         if not isinstance(slice_byte_offset, int):
             slice_byte_offset = tvm.arith.Analyzer().simplify(slice_byte_offset)
+        # Same skip rule the restrict uses, so these line up with `tile`'s modes.
+        logical_extents = [
+            r.extent for r in region
+            if not (isinstance(r.extent, IntImm) and r.extent.value == 1)
+        ]
     assert cute.rank(tile) == 2, f"UMMA operand tile must be rank-2 (MN, K), got rank {cute.rank(tile)}"
     # Present in UMMA (MN, K) order, then recast the swizzled element layout to
     # uint128_t (exactly CuTe's recast<uint128_t const>(tensor)).
     mn_idx = 1 if transposed else 0
     k_idx = 1 - mn_idx
+    # Widening is only sound along MN: the descriptor walks K by its own stride,
+    # so a K extent that does not tile its mode is not covered here.
+    assert all(w == mn_idx for w in widened_modes), (
+        f"UMMA operand region does not tile its physical layout along a non-MN mode "
+        f"(widened sub-modes {widened_modes}, MN is {mn_idx}); only a partial MN "
+        f"extent over a full physical tiling is supported."
+    )
+    # MN extent stays logical: `mn_dim` feeds swizzle_atom_elems for the
+    # unswizzled case, where the atom really is the operand's own MN span.
     mn_dim = int(cute.size(tile[mn_idx]))
+    if widened_modes and logical_extents is not None:
+        logical_mn = logical_extents[mn_idx]
+        assert isinstance(logical_mn, IntImm), (
+            "UMMA operand with a widened MN mode needs a static MN extent")
+        mn_dim = int(logical_mn.value)
     mnk = cute.make_layout([tile[mn_idx], tile[k_idx]])
     u128 = cute.ComposedLayout(composed_elem.swizzle, composed_elem.offset, mnk).recast(elem_bits, 128)
     mn_mode, k_mode = u128.layout[0], u128.layout[1]
@@ -281,6 +317,8 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         num_elems_per_byte: int = 1,
         is_m_first: bool = False,
         thread_var: Var | None = None,
+        # `tmem_base`：预装 TMEM 基址的 local 的 data Var；None 走默认路径。
+        tmem_base=None,
     ):
         super().__init__(
             a_dtype,
@@ -298,6 +336,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
             is_m_first,
             thread_var,
         )
+        self.tmem_base = tmem_base
 
     def _assign_a_shared_layout(self, layout: Layout):
         self.a_shared_layout = layout
@@ -364,18 +403,23 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         meta = self.tcgen05_meta
         if is_ts:
             validate_tcgen05_ts_instruction(meta, self.a_dtype, self.a_transposed)
-        if meta.enable_2cta:
-            # Each CTA holds an N/2 shard of B, so how a second cooperative
-            # instruction's window maps into the shard depends on how the
-            # shard was produced; that contract is not defined yet.  Reject
-            # instead of silently walking B's descriptor out of the shard.
-            assert self.tcgen05_num_inst_n == 1, (
-                f"2CTA TCGEN5MMA currently supports a single instruction along N; "
-                f"got N={self.block_col_warps * self.warp_col_tiles} with instruction N={meta.atom_n}"
-            )
+        # For 2CTA, each CTA holds N/2 columns of B and each instruction consumes
+        # b_atom_n_per_cta = atom_n // 2 columns per CTA; multiple N instructions
+        # step by b_atom_n_per_cta cleanly across each CTA's shard.
         analyzer = tvm.arith.Analyzer()
 
-        def check(region, operand, transposed, mn_atom, k_atom, mn_axis_name, k_axis_name):
+        def check(
+            region,
+            operand,
+            transposed,
+            mn_atom,
+            k_atom,
+            mn_axis_name,
+            k_axis_name,
+            *,
+            mn_origin_atom=None,
+            k_origin_atom=None,
+        ):
             ranges = region.region
             assert len(ranges) >= 2, f"TCGEN5MMA {operand} must have at least two modes, got rank {len(ranges)}"
             for axis, axis_range in enumerate(ranges[:-2]):
@@ -384,9 +428,14 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
                 )
             row_range, col_range = ranges[-2:]
             mn_range, k_range = (col_range, row_range) if transposed else (row_range, col_range)
-            for mode_name, mode_range, atom in ((mn_axis_name, mn_range, mn_atom), (k_axis_name, k_range, k_atom)):
-                assert analyzer.can_prove_equal(mode_range.min % atom, 0), (
-                    f"TCGEN5MMA {operand} {mode_name} origin {mode_range.min} must be aligned to the selected atom {atom}"
+            mn_origin_atom = mn_atom if mn_origin_atom is None else mn_origin_atom
+            k_origin_atom = k_atom if k_origin_atom is None else k_origin_atom
+            for mode_name, mode_range, atom, origin_atom in (
+                (mn_axis_name, mn_range, mn_atom, mn_origin_atom),
+                (k_axis_name, k_range, k_atom, k_origin_atom),
+            ):
+                assert analyzer.can_prove_equal(mode_range.min % origin_atom, 0), (
+                    f"TCGEN5MMA {operand} {mode_name} origin {mode_range.min} must be aligned to {origin_atom}"
                 )
                 assert analyzer.can_prove_equal(mode_range.extent % atom, 0), (
                     f"TCGEN5MMA {operand} {mode_name} extent {mode_range.extent} must be a multiple of the selected atom {atom}"
@@ -396,8 +445,23 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         # TileLang B is [K,N] by default and [N,K] when transpose_B=True,
         # opposite to A's physical-axis convention.
         # CUTLASS partitions each 2SM instruction's BLayout into N/2 per CTA.
-        check(B_region, "B", not self.b_transposed, meta.b_atom_n_per_cta, meta.atom_k, "N", "K")
-        check(C_region, "C", False, meta.atom_m_per_cta, meta.atom_n, "M", "N")
+        # B is in SMEM; its N slice origin (e.g. V = kv[:, 64:256] with atom_n=192)
+        # is governed by SMEM layout/swizzle alignment checked in
+        # compute_umma_descriptor, not by the MMA instruction's N extent.
+        check(B_region, "B", not self.b_transposed, meta.b_atom_n_per_cta, meta.atom_k, "N", "K", mn_origin_atom=1)
+        # The accumulator base is a TMEM column address.  Its N origin is not
+        # tied to the instruction's N extent: FlashKDA legally issues N=160 at
+        # taddr+64.  Keep M atom alignment and N extent validation intact.
+        check(
+            C_region,
+            "C",
+            False,
+            meta.atom_m_per_cta,
+            meta.atom_n,
+            "M",
+            "N",
+            k_origin_atom=1,
+        )
 
     def compute_tcgen05_c_tmem_params(self, C_region: BufferRegion) -> TCGEN05TensorMemoryParams:
         """Compute accumulator TMEM addressing for one operand Region.
@@ -468,7 +532,31 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         a_params = self.compute_tcgen05_a_desc_params(A_region)
         b_params = self.compute_tcgen05_b_desc_params(B_region)
         c_params = self.compute_tcgen05_c_tmem_params(C_region)
+        if self.tmem_base is not None:
+            from dataclasses import replace as _dc_replace
+            c_params = _dc_replace(c_params, data=self.tmem_base)
         instr_desc = self.compute_tcgen05_instr_desc()
+
+        group_plan = None
+        if os.environ.get("TL_TCGEN05_GROUP_ISSUE", "1") == "1":
+            group_plan = self._plan_tcgen05_ss_groups(num_inst_m, num_inst_n, num_k_atoms, a_params,
+                                                      b_params, c_params)
+
+        if group_plan is not None:
+
+            @T.macro
+            def _warp_mma_ss_grouped(A_region, B_region, mbar):
+                desc_a = T.alloc_tcgen05_smem_desc()
+                desc_b = T.alloc_tcgen05_smem_desc()
+                self.init_tcgen05_a_desc(desc_a, A_region, a_params)
+                self.init_tcgen05_b_desc(desc_b, B_region, b_params)
+
+                self._emit_tcgen05_ss_groups(desc_a, desc_b, group_plan, c_params, instr_desc,
+                                             clear_accum)
+                if mbar is not None:
+                    self.tcgen05_atom_arrive(mbar)
+
+            return _warp_mma_ss_grouped(A_region, B_region, mbar)
 
         @T.macro
         def _warp_mma_ss(A_region, B_region, mbar):
@@ -518,7 +606,45 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         a_params = self.compute_tcgen05_a_tmem_params(A_region)
         b_params = self.compute_tcgen05_b_desc_params(B_region)
         c_params = self.compute_tcgen05_c_tmem_params(C_region)
+        # `tmem_base` 给定时，把 A/C 的 data Var 换成那个已装好基址的 local。
+        # codegen 发的是 `*reinterpret_cast<uint32_t*>(data) + offset`：data 指向
+        # local 时这条 deref 是寄存器读，多个 gemm 调用共用同一个值；offset 不变，
+        # 所以地址结果完全一样。对齐 flashinfer 的 `make_warp_uniform`。
+        if self.tmem_base is not None:
+            from dataclasses import replace as _dc_replace
+            a_params = _dc_replace(a_params, data=self.tmem_base)
+            c_params = _dc_replace(c_params, data=self.tmem_base)
         instr_desc = self.compute_tcgen05_instr_desc()
+
+        # Grouped issue (default on; TL_TCGEN05_GROUP_ISSUE=0 disables): one
+        # warp election per K run, with the A TMEM address and B descriptor
+        # advanced in registers.  Mirrors flashinfer
+        # `flashkda_bf16_fused_m128.cu:1537`.  Safe as a default because
+        # _plan_tcgen05_ts_groups returns None -- falling back to the per-atom
+        # path -- whenever the run is not expressible in the closed form the
+        # group template implements.
+        group_plan = None
+        if os.environ.get("TL_TCGEN05_DEBUG", "0") == "1":
+            print(f"[TSDBG] tcgen05mma_ts abbrv={self.a_dtype_abbrv} "
+                  f"m={num_inst_m} n={num_inst_n} k={num_k_atoms} "
+                  f"kmajor={b_params.is_k_major} env={os.environ.get('TL_TCGEN05_GROUP_ISSUE')}", flush=True)
+        if os.environ.get("TL_TCGEN05_GROUP_ISSUE", "1") == "1":
+            group_plan = self._plan_tcgen05_ts_groups(num_inst_m, num_inst_n, num_k_atoms, a_params,
+                                                      b_params, c_params)
+
+        if group_plan is not None:
+
+            @T.macro
+            def _warp_mma_ts_grouped(B_region, mbar):
+                desc_b = T.alloc_tcgen05_smem_desc()
+                self.init_tcgen05_b_desc(desc_b, B_region, b_params)
+
+                self._emit_tcgen05_ts_groups(desc_b, group_plan, a_params, c_params, instr_desc,
+                                             clear_accum)
+                if mbar is not None:
+                    self.tcgen05_atom_arrive(mbar)
+
+            return _warp_mma_ts_grouped(B_region, mbar)
 
         @T.macro
         def _warp_mma_ts(B_region, mbar):
@@ -533,6 +659,295 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
                 self.tcgen05_atom_arrive(mbar)
 
         return _warp_mma_ts(B_region, mbar)
+
+    def _emit_tcgen05_ts_groups(self, desc_b, group_plan, a_params, c_params, instr_desc,
+                                clear_accum):
+        """Emit one grouped-TS call per plan entry.
+
+        Kept out of the ``@T.macro`` body on purpose: macro bodies are AST-parsed
+        and reject a plain Python ``for``, while an ordinary method call from
+        inside one executes normally (same shape as ``tcgen05_ts_atom``).
+        """
+        for plan in group_plan:
+            self._emit_one_tcgen05_ts_group(desc_b, plan, a_params, c_params, instr_desc,
+                                            clear_accum)
+
+    def _emit_one_tcgen05_ts_group(self, desc_b, plan, a_params, c_params, instr_desc,
+                                   clear_accum):
+        """One grouped-TS call, wrapped so the intrinsic becomes a statement.
+
+        ``T.ptx_*`` returns a handle expression; it only lands in the IR when a
+        ``@T.macro`` carrying it is invoked — same pattern as
+        ``tcgen05_ts_atom``.  Calling the intrinsic bare drops it silently.
+        """
+        mask_zero = T.cast(0, T.int32)
+
+        @T.macro
+        def _ts_group(desc_b):
+            T.ptx_tcgen05_mma_ts_group(
+                self.a_dtype_abbrv,
+                a_params.data,
+                plan["a_base"],
+                desc_b.data,
+                plan["b_base"],
+                c_params.data,
+                plan["c_base"],
+                instr_desc,
+                T.Select(clear_accum, 0, 1),
+                mask_zero,
+                mask_zero,
+                mask_zero,
+                mask_zero,
+                self.tcgen05_meta.enable_2cta,
+                plan["num_k"],
+                plan["a_step"],
+                plan["b_small"],
+                plan["b_big"],
+                plan["b_period"],
+                self.tcgen05_meta.enable_ws,
+            )
+
+        return _ts_group(desc_b)
+
+    def _emit_tcgen05_ss_groups(self, desc_a, desc_b, group_plan, c_params, instr_desc,
+                                clear_accum):
+        for plan in group_plan:
+            self._emit_one_tcgen05_ss_group(desc_a, desc_b, plan, c_params, instr_desc,
+                                            clear_accum)
+
+    def _emit_one_tcgen05_ss_group(self, desc_a, desc_b, plan, c_params, instr_desc,
+                                   clear_accum):
+        mask_zero = T.cast(0, T.int32)
+
+        @T.macro
+        def _ss_group(desc_a, desc_b):
+            T.ptx_tcgen05_mma_ss_group(
+                self.a_dtype_abbrv,
+                desc_a.data,
+                plan["a_base"],
+                desc_b.data,
+                plan["b_base"],
+                c_params.data,
+                plan["c_base"],
+                instr_desc,
+                T.Select(clear_accum, 0, 1),
+                mask_zero,
+                mask_zero,
+                mask_zero,
+                mask_zero,
+                self.tcgen05_meta.enable_ws,
+                self.tcgen05_meta.enable_2cta,
+                plan["num_k"],
+                plan["num_n"],
+                plan["a_small"],
+                plan["a_big"],
+                plan["a_period"],
+                plan["b_small"],
+                plan["b_big"],
+                plan["b_period"],
+                plan["b_n_bytes"],
+                plan["c_n_step"],
+            )
+
+        return _ss_group(desc_a, desc_b)
+
+    def _plan_tcgen05_ss_groups(self, num_inst_m, num_inst_n, num_k_atoms, a_params, b_params,
+                                c_params):
+        """Plan one grouped SS issue per M atom (with K-outer / N-inner ping-pong), or None."""
+        if self.a_dtype_abbrv not in ("f16", "bf16"):
+            return None
+        if num_k_atoms * num_inst_n < 2:
+            return None
+
+        meta = self.tcgen05_meta
+        atom_n = meta.atom_n
+        b_atom_n_per_cta = meta.b_atom_n_per_cta
+        atom_m_per_cta = meta.atom_m_per_cta
+        m_dim = self.block_row_warps * self.warp_row_tiles
+        n_dim = self.block_col_warps * self.warp_col_tiles
+        n_dim_per_cta = n_dim // 2 if meta.enable_2cta else n_dim
+        micro_size_k = self.micro_size_k
+        k_dim = self.chunk
+        a_elem_bits = a_params.elem_bits
+        b_elem_bits = b_params.elem_bits
+        ak_atom_size = a_params.k_atom_size
+        bk_atom_size = b_params.k_atom_size
+        a_swizzle_atom_elems = a_params.swizzle_atom_elems
+        b_swizzle_atom_elems = b_params.swizzle_atom_elems
+        ana = tvm.arith.Analyzer()
+
+        def _const(expr):
+            simplified = ana.simplify(expr)
+            return int(simplified.value) if isinstance(simplified, IntImm) else None
+
+        def _a_elem_offset(inst_m_idx, ki):
+            if a_params.is_k_major:
+                if a_params.swizzle_mode.is_none() and a_params.leading_byte_offset > 1:
+                    u128_elems = _bytes_to_elements(16, a_elem_bits)
+                    return (inst_m_idx * atom_m_per_cta * u128_elems +
+                            ki * (micro_size_k // u128_elems) * a_params.leading_byte_offset * u128_elems)
+                return ((ki % ak_atom_size) * micro_size_k +
+                        inst_m_idx * atom_m_per_cta * a_swizzle_atom_elems +
+                        (ki // ak_atom_size) * m_dim * a_swizzle_atom_elems)
+            return inst_m_idx * atom_m_per_cta * k_dim + ki * a_swizzle_atom_elems * micro_size_k
+
+        def _b_elem_offset(inst_n_idx, ki):
+            if b_params.is_k_major:
+                if b_params.swizzle_mode.is_none() and b_params.leading_byte_offset > 1:
+                    u128_elems = _bytes_to_elements(16, b_elem_bits)
+                    return (inst_n_idx * b_atom_n_per_cta * u128_elems +
+                            ki * (micro_size_k // u128_elems) * b_params.leading_byte_offset * u128_elems)
+                return ((ki // bk_atom_size) * n_dim_per_cta * b_swizzle_atom_elems +
+                        (ki % bk_atom_size) * micro_size_k +
+                        inst_n_idx * b_atom_n_per_cta * b_swizzle_atom_elems)
+            return ki * b_swizzle_atom_elems * micro_size_k + inst_n_idx * b_atom_n_per_cta * (
+                k_dim if n_dim_per_cta // b_swizzle_atom_elems > 1 else 1)
+
+        # B steps along K and N (independent of inst_m_idx)
+        b_base = _elements_to_bytes(_b_elem_offset(0, 0), b_elem_bits)
+        b_small = (_elements_to_bytes(_b_elem_offset(0, 1), b_elem_bits) - b_base) if num_k_atoms > 1 else 0
+        if b_params.is_k_major and not (b_params.swizzle_mode.is_none() and b_params.leading_byte_offset > 1) and num_k_atoms > bk_atom_size:
+            b_period = bk_atom_size
+            b_big = _elements_to_bytes(_b_elem_offset(0, bk_atom_size), b_elem_bits) - b_base
+        else:
+            b_period = num_k_atoms
+            b_big = 0
+        b_n_bytes = (_elements_to_bytes(_b_elem_offset(1, 0), b_elem_bits) - b_base) if num_inst_n > 1 else 0
+        for nh in range(num_inst_n):
+            for ki in range(num_k_atoms):
+                want = _elements_to_bytes(_b_elem_offset(nh, ki), b_elem_bits) - b_base
+                got = (ki // b_period) * b_big + (ki % b_period) * b_small + nh * b_n_bytes
+                if want != got:
+                    return None
+
+        plans = []
+        for inst_m_idx in range(num_inst_m):
+            a_base = _elements_to_bytes(_a_elem_offset(inst_m_idx, 0), a_elem_bits)
+            a_small = (_elements_to_bytes(_a_elem_offset(inst_m_idx, 1), a_elem_bits) - a_base) if num_k_atoms > 1 else 0
+            if a_params.is_k_major and not (a_params.swizzle_mode.is_none() and a_params.leading_byte_offset > 1) and num_k_atoms > ak_atom_size:
+                a_period = ak_atom_size
+                a_big = _elements_to_bytes(_a_elem_offset(inst_m_idx, ak_atom_size), a_elem_bits) - a_base
+            else:
+                a_period = num_k_atoms
+                a_big = 0
+            for ki in range(num_k_atoms):
+                want = _elements_to_bytes(_a_elem_offset(inst_m_idx, ki), a_elem_bits) - a_base
+                got = (ki // a_period) * a_big + (ki % a_period) * a_small
+                if want != got:
+                    return None
+
+            c_offsets = [
+                c_params.atom_offset(inst_m_idx * atom_m_per_cta, nh * atom_n)
+                for nh in range(num_inst_n)
+            ]
+            c_n_step = _const(c_offsets[1] - c_offsets[0]) if num_inst_n > 1 else 0
+            if c_n_step is None:
+                return None
+            for nh in range(num_inst_n):
+                if _const(c_offsets[nh] - c_offsets[0] - nh * c_n_step) != 0:
+                    return None
+
+            plans.append({
+                "a_base": a_base,
+                "b_base": b_base,
+                "c_base": c_offsets[0],
+                "num_k": num_k_atoms,
+                "num_n": num_inst_n,
+                "a_small": a_small,
+                "a_big": a_big,
+                "a_period": a_period,
+                "b_small": b_small,
+                "b_big": b_big,
+                "b_period": b_period,
+                "b_n_bytes": b_n_bytes,
+                "c_n_step": c_n_step,
+            })
+        return plans or None
+
+    def _plan_tcgen05_ts_groups(self, num_inst_m, num_inst_n, num_k_atoms, a_params, b_params,
+                                c_params):
+        """Plan one grouped TS issue per (n, m) atom, or return ``None``.
+
+        The group template advances A by a constant ``a_step`` per K atom and B
+        by ``(k // b_period) * b_big + (k % b_period) * b_small`` bytes.  This
+        derives those constants from the same expressions the per-atom emitter
+        uses and **verifies** them against every K atom; any mismatch, symbolic
+        step, or unsupported dtype returns ``None`` so the caller keeps the
+        per-atom path.
+        """
+        if self.a_dtype_abbrv not in ("f16", "bf16"):
+            return None
+        if num_k_atoms < 2:
+            return None
+
+        meta = self.tcgen05_meta
+        atom_n = meta.atom_n
+        atom_m_per_cta = meta.atom_m_per_cta
+        n_dim = self.block_col_warps * self.warp_col_tiles
+        n_dim_per_cta = n_dim // 2 if meta.enable_2cta else n_dim
+        micro_size_k = self.micro_size_k
+        k_dim = self.chunk
+        b_elem_bits = b_params.elem_bits
+        bk_atom_size = b_params.k_atom_size
+        b_swizzle_atom_elems = b_params.swizzle_atom_elems
+        ana = tvm.arith.Analyzer()
+
+        def _const(expr):
+            simplified = ana.simplify(expr)
+            return int(simplified.value) if isinstance(simplified, IntImm) else None
+
+        b_atom_n_per_cta = meta.b_atom_n_per_cta
+
+        def _b_elem_offset(inst_n_idx, ki):
+            if b_params.is_k_major:
+                return ((ki // bk_atom_size) * n_dim_per_cta * b_swizzle_atom_elems +
+                        (ki % bk_atom_size) * micro_size_k +
+                        inst_n_idx * b_atom_n_per_cta * b_swizzle_atom_elems)
+            return ki * b_swizzle_atom_elems * micro_size_k + inst_n_idx * b_atom_n_per_cta * (
+                k_dim if n_dim_per_cta // b_swizzle_atom_elems > 1 else 1)
+
+        plans = []
+        for inst_n_idx in range(num_inst_n):
+            # B byte steps, taken from the closed form and then checked on every atom.
+            b_base = _elements_to_bytes(_b_elem_offset(inst_n_idx, 0), b_elem_bits)
+            b_small = _elements_to_bytes(_b_elem_offset(inst_n_idx, 1), b_elem_bits) - b_base
+            if b_params.is_k_major and num_k_atoms > bk_atom_size:
+                b_period = bk_atom_size
+                b_big = (_elements_to_bytes(_b_elem_offset(inst_n_idx, bk_atom_size), b_elem_bits) -
+                         b_base)
+            else:
+                b_period = num_k_atoms
+                b_big = 0
+            for ki in range(num_k_atoms):
+                want = _elements_to_bytes(_b_elem_offset(inst_n_idx, ki), b_elem_bits) - b_base
+                if want != (ki // b_period) * b_big + (ki % b_period) * b_small:
+                    return None
+
+            for inst_m_idx in range(num_inst_m):
+                # A TMEM steps: atom_offset packs (datapath << 16) | column, so a
+                # constant difference is only trustworthy if it holds for all atoms.
+                a_offsets = [
+                    a_params.atom_offset(inst_m_idx * atom_m_per_cta, ki * meta.atom_k)
+                    for ki in range(num_k_atoms)
+                ]
+                a_step = _const(a_offsets[1] - a_offsets[0])
+                if a_step is None:
+                    return None
+                for ki in range(num_k_atoms):
+                    if _const(a_offsets[ki] - a_offsets[0] - ki * a_step) != 0:
+                        return None
+                plans.append({
+                    "a_base": a_offsets[0],
+                    "b_base": b_base,
+                    "c_base": c_params.atom_offset(inst_m_idx * atom_m_per_cta,
+                                                   inst_n_idx * atom_n),
+                    "num_k": num_k_atoms,
+                    "a_step": a_step,
+                    "b_small": b_small,
+                    "b_big": b_big,
+                    "b_period": b_period,
+                })
+        return plans or None
 
     def tcgen05mma_blockscaled(
         self,
@@ -953,13 +1368,21 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         b_swizzle_atom_elems = b_params.swizzle_atom_elems
         mask_zero = T.cast(0, T.int32)
 
+        b_atom_n_per_cta = meta.b_atom_n_per_cta
         # Pre-compute offsets
         if a_params.is_k_major:
-            A_elem_offset = (
-                (ki % ak_atom_size) * micro_size_k
-                + inst_m_idx * atom_m_per_cta * a_swizzle_atom_elems
-                + (ki // ak_atom_size) * m_dim * a_swizzle_atom_elems
-            )
+            if a_params.swizzle_mode.is_none() and a_params.leading_byte_offset > 1:
+                u128_elems = _bytes_to_elements(16, a_elem_bits)
+                A_elem_offset = (
+                    inst_m_idx * atom_m_per_cta * u128_elems
+                    + ki * (micro_size_k // u128_elems) * a_params.leading_byte_offset * u128_elems
+                )
+            else:
+                A_elem_offset = (
+                    (ki % ak_atom_size) * micro_size_k
+                    + inst_m_idx * atom_m_per_cta * a_swizzle_atom_elems
+                    + (ki // ak_atom_size) * m_dim * a_swizzle_atom_elems
+                )
         else:
             A_elem_offset = inst_m_idx * atom_m_per_cta * k_dim + ki * a_swizzle_atom_elems * micro_size_k
 
@@ -967,10 +1390,10 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
             B_elem_offset = (
                 (ki // bk_atom_size) * n_dim_per_cta * b_swizzle_atom_elems
                 + (ki % bk_atom_size) * micro_size_k
-                + inst_n_idx * atom_n * b_swizzle_atom_elems
+                + inst_n_idx * b_atom_n_per_cta * b_swizzle_atom_elems
             )
         else:
-            B_elem_offset = ki * b_swizzle_atom_elems * micro_size_k + inst_n_idx * atom_n * (
+            B_elem_offset = ki * b_swizzle_atom_elems * micro_size_k + inst_n_idx * b_atom_n_per_cta * (
                 k_dim if n_dim_per_cta // b_swizzle_atom_elems > 1 else 1
             )
 
@@ -1056,14 +1479,15 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
         A_tmem_offset = a_params.atom_offset(inst_m_idx * atom_m_per_cta, ki * meta.atom_k)
 
+        b_atom_n_per_cta = meta.b_atom_n_per_cta
         if b_params.is_k_major:
             B_elem_offset = (
                 (ki // bk_atom_size) * n_dim_per_cta * b_swizzle_atom_elems
                 + (ki % bk_atom_size) * micro_size_k
-                + inst_n_idx * atom_n * b_swizzle_atom_elems
+                + inst_n_idx * b_atom_n_per_cta * b_swizzle_atom_elems
             )
         else:
-            B_elem_offset = ki * b_swizzle_atom_elems * micro_size_k + inst_n_idx * atom_n * (
+            B_elem_offset = ki * b_swizzle_atom_elems * micro_size_k + inst_n_idx * b_atom_n_per_cta * (
                 k_dim if n_dim_per_cta // b_swizzle_atom_elems > 1 else 1
             )
         B_byte_offset = _elements_to_bytes(B_elem_offset, b_elem_bits)
@@ -1154,14 +1578,15 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         else:
             A_elem_offset = inst_m_idx * atom_m_per_cta * k_dim + ki * a_swizzle_atom_elems * micro_size_k
 
+        b_atom_n_per_cta = meta.b_atom_n_per_cta
         if b_params.is_k_major:
             B_elem_offset = (
                 (ki // bk_atom_size) * n_dim_per_cta * b_swizzle_atom_elems
                 + (ki % bk_atom_size) * micro_size_k
-                + inst_n_idx * atom_n * b_swizzle_atom_elems
+                + inst_n_idx * b_atom_n_per_cta * b_swizzle_atom_elems
             )
         else:
-            B_elem_offset = ki * b_swizzle_atom_elems * micro_size_k + inst_n_idx * atom_n * (
+            B_elem_offset = ki * b_swizzle_atom_elems * micro_size_k + inst_n_idx * b_atom_n_per_cta * (
                 k_dim if n_dim_per_cta // b_swizzle_atom_elems > 1 else 1
             )
 

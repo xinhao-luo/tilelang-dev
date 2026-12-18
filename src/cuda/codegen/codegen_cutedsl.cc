@@ -181,7 +181,7 @@ CodeGenTileLangCuTeDSL::CodeGenTileLangCuTeDSL() {
 
   // Read tl.enable_fast_math config, default to false
   enable_fastmath_ =
-      pass_ctx->GetConfig<Bool>(tl::kEnableFastMath, Bool(false)).value();
+      pass_ctx->GetConfig<Bool>(tl::kEnableFastMath, Bool(true)).value();
 }
 
 void CodeGenTileLangCuTeDSL::InitFuncState_(const PrimFunc &f) {

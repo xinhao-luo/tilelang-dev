@@ -150,6 +150,38 @@ class Fragment(Layout):
         """
         return _ffi_api.Fragment_replicate(self, replicate)
 
+    def at_warp(self, warp: int, warp_size: int = 32) -> "Fragment":
+        """Move this fragment's thread map onto warp `warp` of the block.
+
+        `repeat(repeat_on_thread=True)` spreads a tile over *several* warps;
+        this instead says "the same one-warp tile, executed by warp k".  It is
+        what a warp-specialized branch needs: a tile graph says how data is
+        split across threads, but not which threads run a given branch, and a
+        guard written as `tx // 32 == k` does not narrow the inferred thread
+        range (only comparison guards such as `tx < N` do).  Without this the
+        warp index has to be hand-written into `forward_thread_fn`.
+
+        Parameters
+        ----------
+        warp : int
+            Warp index within the block.
+        warp_size : int, optional
+            Threads per warp (32 on CUDA).
+
+        Returns
+        -------
+        Fragment
+            The same index map, with every thread id shifted by
+            ``warp * warp_size``.
+        """
+        shape = list(self.get_input_shape())
+        base = self
+        return Fragment(
+            shape,
+            forward_thread_fn=lambda *idx: warp * warp_size + base.map_forward_thread(list(idx))[0],
+            forward_index_fn=lambda *idx: base.map_forward_index(list(idx))[0],
+        )
+
     def condense_rep_var(self) -> "Fragment":
         """
         Condense or fold the replicate variable into the existing iteration space.

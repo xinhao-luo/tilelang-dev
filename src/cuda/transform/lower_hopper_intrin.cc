@@ -28,9 +28,11 @@ using namespace ffi;
 #if (CUDA_MAJOR_VERSION >= 12)
 class LowerHopperIntrin : public StmtExprMutator {
 public:
-  static PrimFunc Substitute(PrimFunc &f, bool disable_shuffle_elect) {
+  static PrimFunc Substitute(PrimFunc &f, bool disable_shuffle_elect,
+                             bool tma_descriptor_global, int64_t acquire_tid) {
     PrimFuncNode *fptr = f.CopyOnWrite();
-    LowerHopperIntrin substituter(disable_shuffle_elect);
+    LowerHopperIntrin substituter(disable_shuffle_elect, tma_descriptor_global,
+                                  acquire_tid);
     fptr->body = substituter.VisitStmt(f->body);
     // Collect prologue/epilogue statements for host-side setup/teardown
     Array<Stmt> prologue_stmts;
@@ -159,7 +161,13 @@ public:
         } else {
           Array<Stmt> stmt_seq;
           PrimExpr condition;
-          if (!disable_shuffle_elect_) {
+          if (tma_descriptor_global_ && acquire_tid_ >= 0) {
+            // Pin the acquire fences to a specific thread (FlashInfer issues
+            // them from warp 8 lane 0).  The rendezvous that makes them visible
+            // to the other warps is the __syncthreads() that already precedes
+            // every TMA use.
+            condition = EQ(iv->var, IntImm(iv->var.dtype(), acquire_tid_));
+          } else if (!disable_shuffle_elect_) {
             condition = Call(DataType::Bool(), tl_shuffle_elect(), {0});
           } else {
             condition = EQ(iv->var, 0);
@@ -188,15 +196,28 @@ public:
       } else {
         String name = call->args[2].as<Var>().value()->name_hint;
         var = Var(name + "_desc",
-                  PointerType(PrimType(CuTensorMapType()), "grid_constant"));
+                  PointerType(PrimType(CuTensorMapType()),
+                              tma_descriptor_global_ ? "tensormap_global"
+                                                     : "grid_constant"));
         Call call_ref = GetRef<Call>(call);
         desc_map_[call_ref] = var;
         Array<PrimExpr> init_desc_args = MakeInitDescArgs(call_ref, var);
         init_desc_arg_map_.Set(var, init_desc_args);
-        desc_inits_.push_back({call->args[2].as<Var>().value().get(),
-                               MakeInitDescStmt(var, init_desc_args), false});
+        desc_inits_.push_back(
+            {call->args[2].as<Var>().value().get(),
+             MakeInitDescStmt(var, init_desc_args, tma_descriptor_global_,
+                              next_desc_slot_++),
+             false});
+        // A by-value `__grid_constant__` descriptor only needs a cache warm
+        // (`prefetch.tensormap`).  A descriptor living in mutable global memory
+        // additionally needs the acquire fence so the publishing writes are
+        // visible to this CTA's tensormap proxy; the two are not
+        // interchangeable.
         prefetch_calls_.push_back(Evaluate(
-            Call(DataType::Handle(), prefetch_tma_descriptor(), {var})));
+            Call(DataType::Handle(),
+                 tma_descriptor_global_ ? fence_proxy_tensormap_acquire()
+                                        : prefetch_tma_descriptor(),
+                 {var})));
       }
       return var;
     } else {
@@ -251,22 +272,46 @@ private:
   }
 
   static Stmt MakeInitDescStmt(const Var &var,
-                               const Array<PrimExpr> &init_desc_args) {
+                               const Array<PrimExpr> &init_desc_args,
+                               bool tma_descriptor_global = false,
+                               int64_t slot = 0) {
     // Should allocate 128 bytes for TensorMap on stack.
     Call alloc_desc = Call(DataType::Handle(), builtin::tvm_stack_alloca(),
                            {StringImm("tvm_ffi_any"), 16});
+    if (!tma_descriptor_global) {
+      Call init_desc =
+          Call(DataType::Handle(), builtin::tvm_call_packed(), init_desc_args);
+      return SeqStmt({tirx::Bind(var, alloc_desc), Evaluate(init_desc)});
+    }
+    // Global-memory path: encode into a host staging buffer, then publish that
+    // buffer into persistent device memory and bind `var` to the *device*
+    // pointer.  The publish is skipped when the encoded bytes are unchanged.
+    Var host_desc(var->name_hint + "_host",
+                  PointerType(PrimType(CuTensorMapType())));
+    Array<PrimExpr> encode_args = init_desc_args;
+    encode_args.Set(1, host_desc);
     Call init_desc =
-        Call(DataType::Handle(), builtin::tvm_call_packed(), init_desc_args);
-    return SeqStmt({tirx::Bind(var, alloc_desc), Evaluate(init_desc)});
+        Call(DataType::Handle(), builtin::tvm_call_packed(), encode_args);
+    Call publish = Call(DataType::Handle(), builtin::tvm_call_packed(),
+                        {StringImm(tvm_tensormap_publish_device), host_desc,
+                         IntImm(DataType::Int(64), slot)});
+    return SeqStmt({tirx::Bind(host_desc, alloc_desc), Evaluate(init_desc),
+                    tirx::Bind(var, publish)});
   }
 
   Array<Stmt> prefetch_calls_;
   std::unordered_map<Call, Var, StructuralHash, ExprDeepEqual> desc_map_;
   std::vector<DescInit> desc_inits_;
   Map<Var, Array<PrimExpr>> init_desc_arg_map_;
-  LowerHopperIntrin(bool disable_shuffle_elect)
-      : disable_shuffle_elect_(disable_shuffle_elect) {}
+  LowerHopperIntrin(bool disable_shuffle_elect, bool tma_descriptor_global,
+                    int64_t acquire_tid)
+      : disable_shuffle_elect_(disable_shuffle_elect),
+        tma_descriptor_global_(tma_descriptor_global),
+        acquire_tid_(acquire_tid) {}
   bool disable_shuffle_elect_;
+  bool tma_descriptor_global_;
+  int64_t acquire_tid_;
+  int64_t next_desc_slot_ = 0;
 };
 
 using namespace tirx::transform;
@@ -275,7 +320,14 @@ tvm::transform::Pass LowerHopperIntrin() {
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
     bool disable_shuffle_elect =
         ctx->GetConfig<Bool>(kDisableShuffleElect, Bool(false)).value();
-    return LowerHopperIntrin::Substitute(f, disable_shuffle_elect);
+    bool tma_descriptor_global =
+        ctx->GetConfig<Bool>(kTMADescriptorGlobal, Bool(false)).value();
+    int64_t acquire_tid =
+        ctx->GetConfig<Integer>(kTMADescriptorAcquireTid, Integer(-1))
+            .value()
+            ->value;
+    return LowerHopperIntrin::Substitute(f, disable_shuffle_elect,
+                                         tma_descriptor_global, acquire_tid);
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.LowerHopperIntrin", {});
 }

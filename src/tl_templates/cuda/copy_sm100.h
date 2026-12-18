@@ -198,14 +198,17 @@ __device__ __forceinline__ void tcgen05_ld_core(uint32_t const &tmem_start_col,
   }
 }
 
-template <int N, bool pack16, typename dst_t, bool kDependentFalse = false>
+template <int N, bool pack16, bool fence = true, typename dst_t,
+          bool kDependentFalse = false>
 __device__ __forceinline__ void
 tcgen05_ld_32dp32bNx(uint32_t const &tmem_start_col,
                      uint32_t const &tmem_col_offset, dst_t *dst_ptr) {
 #if defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
   tcgen05_ld_core<tl::tmem_ld_32dp32bNx<pack16>, 7, N>(
       tmem_start_col + tmem_col_offset, dst_ptr);
-  tl::fence_view_async_tmem_load();
+  if constexpr (fence) {
+    tl::fence_view_async_tmem_load();
+  }
 #else
   static_assert(kDependentFalse,
                 "tl::tcgen05_ld_32dp32bNx requires sm_100a or a compatible "
@@ -213,14 +216,17 @@ tcgen05_ld_32dp32bNx(uint32_t const &tmem_start_col,
 #endif
 }
 
-template <int N, bool pack16, typename dst_t, bool kDependentFalse = false>
+template <int N, bool pack16, bool fence = true, typename dst_t,
+          bool kDependentFalse = false>
 __device__ __forceinline__ void
 tcgen05_ld_32dp64bNx(uint32_t const &tmem_start_col,
                      uint32_t const &tmem_col_offset, dst_t *dst_ptr) {
 #if defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
   tcgen05_ld_core<tl::tmem_ld_32dp64bNx<pack16>, 7, N>(
       tmem_start_col + tmem_col_offset, dst_ptr);
-  tl::fence_view_async_tmem_load();
+  if constexpr (fence) {
+    tl::fence_view_async_tmem_load();
+  }
 #else
   static_assert(kDependentFalse,
                 "tl::tcgen05_ld_32dp64bNx requires sm_100a or a compatible "
@@ -228,14 +234,17 @@ tcgen05_ld_32dp64bNx(uint32_t const &tmem_start_col,
 #endif
 }
 
-template <int N, bool pack16, typename dst_t, bool kDependentFalse = false>
+template <int N, bool pack16, bool fence = true, typename dst_t,
+          bool kDependentFalse = false>
 __device__ __forceinline__ void
 tcgen05_ld_32dp128bNx(uint32_t const &tmem_start_col,
                       uint32_t const &tmem_col_offset, dst_t *dst_ptr) {
 #if defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
   tcgen05_ld_core<tl::tmem_ld_32dp128bNx<pack16>, 6, N>(
       tmem_start_col + tmem_col_offset, dst_ptr);
-  tl::fence_view_async_tmem_load();
+  if constexpr (fence) {
+    tl::fence_view_async_tmem_load();
+  }
 #else
   static_assert(kDependentFalse,
                 "tl::tcgen05_ld_32dp128bNx requires sm_100a or a compatible "
@@ -243,14 +252,17 @@ tcgen05_ld_32dp128bNx(uint32_t const &tmem_start_col,
 #endif
 }
 
-template <int N, bool pack16, typename dst_t, bool kDependentFalse = false>
+template <int N, bool pack16, bool fence = true, typename dst_t,
+          bool kDependentFalse = false>
 __device__ __forceinline__ void
 tcgen05_ld_32dp256bNx(uint32_t const &tmem_start_col,
                       uint32_t const &tmem_col_offset, dst_t *dst_ptr) {
 #if defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
   tcgen05_ld_core<tl::tmem_ld_32dp256bNx<pack16>, 5, N>(
       tmem_start_col + tmem_col_offset, dst_ptr);
-  tl::fence_view_async_tmem_load();
+  if constexpr (fence) {
+    tl::fence_view_async_tmem_load();
+  }
 #else
   static_assert(kDependentFalse,
                 "tl::tcgen05_ld_32dp256bNx requires sm_100a or a compatible "
@@ -278,14 +290,17 @@ __device__ __forceinline__ void tcgen05_st_core(uint32_t const &tmem_start_col,
   }
 }
 
-template <int N, bool unpack16, typename src_t, bool kDependentFalse = false>
+template <int N, bool unpack16, bool fence = true, typename src_t,
+          bool kDependentFalse = false>
 __device__ __forceinline__ void
 tcgen05_st_32dp32bNx(uint32_t const &tmem_start_col,
                      uint32_t const &tmem_col_offset, src_t const *src_ptr) {
 #if defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
   tcgen05_st_core<tl::tmem_st_32dp32bNx<unpack16>, 7, N>(
       tmem_start_col + tmem_col_offset, src_ptr);
-  tl::fence_view_async_tmem_store();
+  if constexpr (fence) {
+    tl::fence_view_async_tmem_store();
+  }
 #else
   static_assert(kDependentFalse,
                 "tl::tcgen05_st_32dp32bNx requires sm_100a or a compatible "
@@ -293,14 +308,17 @@ tcgen05_st_32dp32bNx(uint32_t const &tmem_start_col,
 #endif
 }
 
-template <int N, bool unpack16, typename src_t, bool kDependentFalse = false>
+template <int N, bool unpack16, bool fence = true, typename src_t,
+          bool kDependentFalse = false>
 __device__ __forceinline__ void
 tcgen05_st_32dp64bNx(uint32_t const &tmem_start_col,
                      uint32_t const &tmem_col_offset, src_t const *src_ptr) {
 #if defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
   tcgen05_st_core<tl::tmem_st_32dp64bNx<unpack16>, 7, N>(
       tmem_start_col + tmem_col_offset, src_ptr);
-  tl::fence_view_async_tmem_store();
+  if constexpr (fence) {
+    tl::fence_view_async_tmem_store();
+  }
 #else
   static_assert(kDependentFalse,
                 "tl::tcgen05_st_32dp64bNx requires sm_100a or a compatible "
@@ -308,14 +326,17 @@ tcgen05_st_32dp64bNx(uint32_t const &tmem_start_col,
 #endif
 }
 
-template <int N, bool unpack16, typename src_t, bool kDependentFalse = false>
+template <int N, bool unpack16, bool fence = true, typename src_t,
+          bool kDependentFalse = false>
 __device__ __forceinline__ void
 tcgen05_st_32dp128bNx(uint32_t const &tmem_start_col,
                       uint32_t const &tmem_col_offset, src_t const *src_ptr) {
 #if defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
   tcgen05_st_core<tl::tmem_st_32dp128bNx<unpack16>, 6, N>(
       tmem_start_col + tmem_col_offset, src_ptr);
-  tl::fence_view_async_tmem_store();
+  if constexpr (fence) {
+    tl::fence_view_async_tmem_store();
+  }
 #else
   static_assert(kDependentFalse,
                 "tl::tcgen05_st_32dp128bNx requires sm_100a or a compatible "
@@ -323,14 +344,17 @@ tcgen05_st_32dp128bNx(uint32_t const &tmem_start_col,
 #endif
 }
 
-template <int N, bool unpack16, typename src_t, bool kDependentFalse = false>
+template <int N, bool unpack16, bool fence = true, typename src_t,
+          bool kDependentFalse = false>
 __device__ __forceinline__ void
 tcgen05_st_32dp256bNx(uint32_t const &tmem_start_col,
                       uint32_t const &tmem_col_offset, src_t const *src_ptr) {
 #if defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
   tcgen05_st_core<tl::tmem_st_32dp256bNx<unpack16>, 5, N>(
       tmem_start_col + tmem_col_offset, src_ptr);
-  tl::fence_view_async_tmem_store();
+  if constexpr (fence) {
+    tl::fence_view_async_tmem_store();
+  }
 #else
   static_assert(kDependentFalse,
                 "tl::tcgen05_st_32dp256bNx requires sm_100a or a compatible "
@@ -485,7 +509,8 @@ TL_DEVICE void tma_load_2sm(const CUtensorMap &descriptor,
 #if (__CUDACC_VER_MAJOR__ > 12) ||                                             \
     (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8)
 template <CacheHintSm90 cache_hint = CacheHintSm90::EVICT_NORMAL,
-          typename BarrierType = uint64_t, bool kDependentFalse = false>
+          bool use_2cta = false, typename BarrierType = uint64_t,
+          bool kDependentFalse = false>
 TL_DEVICE void tma_load_gather4(const CUtensorMap &descriptor,
                                 BarrierType &smem_mbar,
                                 void const *const smem_ptr, int32_t const &col,
@@ -500,13 +525,24 @@ TL_DEVICE void tma_load_gather4(const CUtensorMap &descriptor,
     smem_int_mbar = smem_ptr_to_uint(reinterpret_cast<uint64_t *>(&smem_mbar));
   }
   uint32_t smem_int_ptr = smem_ptr_to_uint(smem_ptr);
-  asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4."
-               "mbarrier::complete_tx::bytes.L2::cache_hint"
-               " [%0], [%1, {%3, %4, %5, %6, %7}], [%2], %8;"
-               :
-               : "r"(smem_int_ptr), "l"(gmem_int_desc), "r"(smem_int_mbar),
-                 "r"(col), "r"(r0), "r"(r1), "r"(r2), "r"(r3), "l"(cache_hint)
-               : "memory");
+  if constexpr (use_2cta) {
+    smem_int_mbar &= Sm100MmaPeerBitMask;
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4."
+                 "mbarrier::complete_tx::bytes.cta_group::2.L2::cache_hint"
+                 " [%0], [%1, {%3, %4, %5, %6, %7}], [%2], %8;"
+                 :
+                 : "r"(smem_int_ptr), "l"(gmem_int_desc), "r"(smem_int_mbar),
+                   "r"(col), "r"(r0), "r"(r1), "r"(r2), "r"(r3), "l"(cache_hint)
+                 : "memory");
+  } else {
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4."
+                 "mbarrier::complete_tx::bytes.L2::cache_hint"
+                 " [%0], [%1, {%3, %4, %5, %6, %7}], [%2], %8;"
+                 :
+                 : "r"(smem_int_ptr), "l"(gmem_int_desc), "r"(smem_int_mbar),
+                   "r"(col), "r"(r0), "r"(r1), "r"(r2), "r"(r3), "l"(cache_hint)
+                 : "memory");
+  }
 #else
   static_assert(kDependentFalse,
                 "tl::tma_load_gather4 requires sm_100 or later");
@@ -519,7 +555,7 @@ TL_DEVICE void
 tma_store_scatter4(const CUtensorMap &descriptor, void const *const smem_ptr,
                    int32_t const &col, int32_t const &r0, int32_t const &r1,
                    int32_t const &r2, int32_t const &r3) {
-#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
   uint64_t gmem_int_desc = reinterpret_cast<uint64_t>(&descriptor);
   uint32_t smem_int_ptr = smem_ptr_to_uint(smem_ptr);
   asm volatile(

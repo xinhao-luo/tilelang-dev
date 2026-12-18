@@ -92,6 +92,7 @@ class GemmTCGEN5(GemmBase):
             warp_row_tiles=warp_row_tiles,
             warp_col_tiles=warp_col_tiles,
             chunk=self.chunk,
+            tmem_base=self.tmem_base,
         )
         a_is_k_major = not self.trans_A
         b_is_k_major = self.trans_B
@@ -148,6 +149,7 @@ class GemmTCGEN5(GemmBase):
             warp_row_tiles=warp_row_tiles,
             warp_col_tiles=warp_col_tiles,
             chunk=self.chunk,
+            tmem_base=self.tmem_base,
         )
 
         if self.A in layout_map:

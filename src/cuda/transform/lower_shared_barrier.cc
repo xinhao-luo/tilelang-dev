@@ -29,14 +29,16 @@ using namespace ffi;
 
 class SharedBarrierRewriter : public StmtExprMutator {
 public:
-  static Stmt Rewrite(Stmt body, bool disable_shuffle_elect = false) {
-    SharedBarrierRewriter rewriter(disable_shuffle_elect);
+  static Stmt Rewrite(Stmt body, bool disable_shuffle_elect = false,
+                      bool warp_parallel_init = false) {
+    SharedBarrierRewriter rewriter(disable_shuffle_elect, warp_parallel_init);
     return rewriter(std::move(body));
   }
 
 private:
-  SharedBarrierRewriter(bool disable_shuffle_elect)
-      : disable_shuffle_elect_(disable_shuffle_elect) {}
+  SharedBarrierRewriter(bool disable_shuffle_elect, bool warp_parallel_init)
+      : disable_shuffle_elect_(disable_shuffle_elect),
+        warp_parallel_init_(warp_parallel_init) {}
 
   Stmt VisitStmt_(const SBlockNode *op) final {
     SBlock block = GetRef<SBlock>(op);
@@ -106,6 +108,8 @@ private:
     // Create init calls for each barrier buffer
     // Initialize each barrier element with its respective arrive count
     Array<Stmt> init_mbarrier_calls_;
+    // (buffer, arrive_counts) —— warp 并行分支按 buffer 成组发射
+    std::vector<std::pair<Buffer, Array<PrimExpr>>> per_buffer_inits_;
     for (auto buffer : barrier_buffers) {
       auto data = buffer->data;
       ICHECK(barrier_init_map.count(data))
@@ -126,22 +130,77 @@ private:
                   arrive_counts[i]});
         init_mbarrier_calls_.push_back(Evaluate(call));
       }
+      per_buffer_inits_.emplace_back(buffer, arrive_counts);
     }
     if (init_mbarrier_calls_.empty())
       return block;
 
     Array<Stmt> new_body;
-    PrimExpr condition;
-    if (!disable_shuffle_elect_) {
-      condition = Call(DataType::Bool(), tl_shuffle_elect(), {0});
+    if (warp_parallel_init_) {
+      // 一个 warp 的 32 个 lane 协作初始化，照 flashinfer
+      // `flashkda_bf16_fused_m128.cu:708-762`：`if (warp == 10)` 之内
+      // 每个 buffer 一条 `for (bar = lane; bar < N; bar += 32)`。
+      // 同一 buffer 内到达数不一致时退回逐元素（用 lane 谓词分派），
+      // 保证任何形状都能表达。
+      Array<Stmt> warp_body;
+      for (auto &kv : per_buffer_inits_) {
+        const Buffer &buffer = kv.first;
+        const Array<PrimExpr> &counts = kv.second;
+        bool uniform = true;
+        for (size_t i = 1; i < counts.size(); i++) {
+          const auto *a = counts[0].as<IntImmNode>();
+          const auto *b = counts[i].as<IntImmNode>();
+          if (!a || !b || a->value != b->value) {
+            uniform = false;
+            break;
+          }
+        }
+        int n = static_cast<int>(counts.size());
+        if (uniform && n > 1) {
+          // for (bar = lane; bar < n; bar += 32) —— 展开成 ceil(n/32) 轮，
+          // 每轮 idx = lane + it*32，越界的轮次由谓词挡掉。
+          Var it("bar_it", DataType::Int(32));
+          PrimExpr idx = thread_var_->var + it * 32;
+          Stmt guarded = IfThenElse(
+              LT(idx, IntImm(DataType::Int(32), n)),
+              Evaluate(Call(DataType::Handle(),
+                            builtin::ptx_init_barrier_thread_count(),
+                            {BufferLoad(buffer, {idx}), counts[0]})),
+              Stmt());
+          int iters = (n + 31) / 32;
+          warp_body.push_back(
+              For(it, IntImm(DataType::Int(32), 0),
+                  IntImm(DataType::Int(32), iters), ForKind::kUnrolled,
+                  guarded));
+        } else {
+          for (int i = 0; i < n; i++) {
+            warp_body.push_back(IfThenElse(
+                EQ(thread_var_->var, IntImm(DataType::Int(32), i % 32)),
+                Evaluate(Call(DataType::Handle(),
+                              builtin::ptx_init_barrier_thread_count(),
+                              {BufferLoad(buffer,
+                                          {IntImm(DataType::Int(32), i)}),
+                               counts[i]})),
+                Stmt()));
+          }
+        }
+      }
+      new_body.push_back(IfThenElse(
+          LT(thread_var_->var, IntImm(DataType::Int(32), 32)),
+          warp_body.size() == 1 ? warp_body[0] : SeqStmt(warp_body), Stmt()));
     } else {
-      condition = EQ(thread_var_->var, 0);
+      PrimExpr condition;
+      if (!disable_shuffle_elect_) {
+        condition = Call(DataType::Bool(), tl_shuffle_elect(), {0});
+      } else {
+        condition = EQ(thread_var_->var, 0);
+      }
+      new_body.push_back(IfThenElse(condition,
+                                    init_mbarrier_calls_.size() == 1
+                                        ? init_mbarrier_calls_.back()
+                                        : SeqStmt(init_mbarrier_calls_),
+                                    Stmt()));
     }
-    new_body.push_back(IfThenElse(condition,
-                                  init_mbarrier_calls_.size() == 1
-                                      ? init_mbarrier_calls_.back()
-                                      : SeqStmt(init_mbarrier_calls_),
-                                  Stmt()));
 
     new_body.push_back(
         Evaluate(Call(DataType::Handle(), ptx_fence_barrier_init(), {})));
@@ -195,13 +254,15 @@ private:
   std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual> buffer_map_;
   // Disable shuffle elect for the warp specialized kernel
   bool disable_shuffle_elect_;
+  bool warp_parallel_init_ = false;
   // Whether the block has a cluster barrier
   bool has_cluster_barrier_ = false;
 };
 
-PrimFunc LowerSharedBarrier(PrimFunc f, bool disable_shuffle_elect) {
-  f.CopyOnWrite()->body =
-      SharedBarrierRewriter::Rewrite(f->body, disable_shuffle_elect);
+PrimFunc LowerSharedBarrier(PrimFunc f, bool disable_shuffle_elect,
+                            bool warp_parallel_init) {
+  f.CopyOnWrite()->body = SharedBarrierRewriter::Rewrite(
+      f->body, disable_shuffle_elect, warp_parallel_init);
   return f;
 }
 
@@ -212,7 +273,10 @@ tvm::transform::Pass LowerSharedBarrier() {
   auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
     bool disable_shuffle_elect =
         ctx->GetConfig<Bool>(kDisableShuffleElect, Bool(false)).value();
-    return tl::LowerSharedBarrier(std::move(f), disable_shuffle_elect);
+    bool warp_parallel_init =
+        ctx->GetConfig<Bool>(kBarrierInitWarpParallel, Bool(true)).value();
+    return tl::LowerSharedBarrier(std::move(f), disable_shuffle_elect,
+                                  warp_parallel_init);
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.LowerSharedBarrier", {});
 }

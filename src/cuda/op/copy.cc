@@ -30,7 +30,9 @@
 
 #include <cctype>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -174,6 +176,23 @@ int GetEvictionPolicy(const CopyNode &op) {
     }
   }
   return 0; // default: evict_normal
+}
+
+int GetL2Promotion(const CopyNode &op) {
+  if (auto val = op.annotations.Get("l2_promotion")) {
+    if (auto int_val = val->as<IntImmNode>()) {
+      int v = static_cast<int>(int_val->value);
+      if (v == 0)
+        return static_cast<int>(CU_TENSOR_MAP_L2_PROMOTION_NONE);
+      if (v == 64)
+        return static_cast<int>(CU_TENSOR_MAP_L2_PROMOTION_L2_64B);
+      if (v == 128)
+        return static_cast<int>(CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+      if (v == 256)
+        return static_cast<int>(CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+    }
+  }
+  return static_cast<int>(CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 }
 
 int64_t GetClusterMask(const CopyNode &op) {
@@ -676,8 +695,33 @@ LayoutMap Copy::InferTMemLayout(const CopyNode &op,
       // region-local coord -> (thread@0, value@1)
       // E.g., local_frag = (128,64):(1@0,1@1) for 32dp32b, 128 threads
       //       (thread = datapath, value = column within the slice).
-      Tcgen05CopyPlan expanded = ExpandTcgen05Layout(GetTcgen05MetaLd32Dp32B(),
-                                                     tile, num_useful_threads);
+      // Which tcgen05 atom shapes the register Fragment.  The default
+      // 32dp32b gives "one datapath per lane, one register per column", which
+      // is the widest-applicable choice but pins the lane->element map.  A
+      // consumer of the fragment may need a different map -- e.g. writing the
+      // result back transposed with stmatrix.trans wants "one column per lane,
+      // consecutive datapaths in registers", which is what 16dp256b gives.
+      // LowerTmem below already tries all four atoms and picks the one that
+      // matches the inferred layout, so selecting here is enough.
+      Tcgen05Meta ld_meta = GetTcgen05MetaLd32Dp32B();
+      if (auto atom = op.annotations.Get("tmem_atom")) {
+        std::string atom_name = Downcast<StringImm>(atom.value())->value;
+        if (atom_name == "32dp32b") {
+          ld_meta = GetTcgen05MetaLd32Dp32B();
+        } else if (atom_name == "16dp64b") {
+          ld_meta = GetTcgen05MetaLd16Dp64B();
+        } else if (atom_name == "16dp128b") {
+          ld_meta = GetTcgen05MetaLd16Dp128B();
+        } else if (atom_name == "16dp256b") {
+          ld_meta = GetTcgen05MetaLd16Dp256B();
+        } else {
+          LOG(FATAL) << "Unknown tmem_atom annotation '" << atom_name
+                     << "'; expected one of 32dp32b, 16dp64b, 16dp128b, "
+                        "16dp256b";
+        }
+      }
+      Tcgen05CopyPlan expanded =
+          ExpandTcgen05Layout(ld_meta, tile, num_useful_threads);
       if (!expanded.defined()) {
         continue;
       }
@@ -1183,18 +1227,25 @@ Stmt Copy::LowerLDSM(const CopyNode &op, const LowerArgs &lower_args,
 
   Buffer shared_tensor = is_ldmatrix ? src : dst;
   Buffer local_tensor = is_ldmatrix ? dst : src;
-  Array<Range> local_region = is_ldmatrix ? src_range : dst_range;
-  bool is_full_range = true;
-  for (size_t i = 0; i < local_region.size(); i++) {
-    if (!analyzer->CanProveEqual(local_region[i]->extent,
+  // 必须与 local_tensor 用同一个选择子。原来写的是
+  // `is_ldmatrix ? src_range : dst_range` —— 和 local_tensor 相反，于是
+  // STSM 时拿 shared 侧的区间去比 fragment 的 shape。只有当两侧形状恰好
+  // 相同（拷贝覆盖整个 shared buffer 且它与 fragment 同秩同形）时才凑巧
+  // 通过；`T.copy(frag, buf[stage, :, :])` 会在这里静默退化成标量存储，
+  // 并且 local_region.size() 比 local_tensor->shape.size() 大时还会越界。
+  Array<Range> local_region = is_ldmatrix ? dst_range : src_range;
+  bool is_full_range = local_region.size() == local_tensor->shape.size();
+  for (size_t i = 0; is_full_range && i < local_region.size(); i++) {
+    if (!is_zero(local_region[i]->min) ||
+        !analyzer->CanProveEqual(local_region[i]->extent,
                                  local_tensor->shape[i])) {
       is_full_range = false;
       break;
     }
   }
-  if (!is_full_range) {
-    return LowerNormal(op, lower_args, analyzer);
-  }
+  // 局部（寄存器）侧的**子区间**两个方向都支持：STSM 取寄存器的一段发出去，
+  // LDSM 把载进来的一段放到寄存器的一段里。下面用有界枚举证明「每个参与线程
+  // 选中的是同一段连续寄存器」，证不出来就退回普通拷贝。
 
   Array<PrimExpr> local_indices =
       op.MakeIndices(loop_vars, is_ldmatrix ? 1 : 0);
@@ -1221,12 +1272,23 @@ Stmt Copy::LowerLDSM(const CopyNode &op, const LowerArgs &lower_args,
           {FloorMod(row_var, 8), FloorMod(col_var, 8)}, std::nullopt);
   PrimExpr local_indices_flattened =
       local_tensor.OffsetOf(local_indices_transformed).back();
-  if (analyzer->CanProveEqual(matrix_8x8_thread_map, local_layout_thread_map) &&
+  // The layout's thread expression usually carries a term that is a multiple
+  // of the warp size (the fragment's warp index).  Comparing it against the
+  // 8x8 map after a FloorMod is the intent, but the analyzer does not always
+  // fold `FloorMod(w * 32 + lane, 32)` down to `lane`, so also accept a match
+  // proven modulo the warp size directly.
+  PrimExpr local_thread_raw =
+      local_layout->ForwardThread(local_indices, std::nullopt);
+  auto thread_map_matches = [&](const PrimExpr &candidate) {
+    return analyzer->CanProveEqual(candidate, local_layout_thread_map) ||
+           analyzer->CanProveEqual(FloorMod(local_thread_raw - candidate, 32),
+                                   0);
+  };
+  if (thread_map_matches(matrix_8x8_thread_map) &&
       IndicesCanVectorize(local_indices_flattened, col_var->var,
                           col_var->dom->extent, 2, analyzer)) {
     is_transposed = false;
-  } else if (analyzer->CanProveEqual(matrix_8x8_thread_map_trans,
-                                     local_layout_thread_map) &&
+  } else if (thread_map_matches(matrix_8x8_thread_map_trans) &&
              IndicesCanVectorize(local_indices_flattened, row_var->var,
                                  row_var->dom->extent, 2, analyzer)) {
     is_transposed = true;
@@ -1250,13 +1312,68 @@ Stmt Copy::LowerLDSM(const CopyNode &op, const LowerArgs &lower_args,
     return LowerNormal(op, lower_args, analyzer);
   }
 
-  for (size_t i = 0; i < dst_range.size(); i++) {
-    if (!is_zero(dst_range[i]->min) ||
-        !analyzer->CanProveEqual(dst_range[i]->extent, dst->shape[i]))
+  // A partial register-side region must select the same contiguous register
+  // interval in every participating thread. Prove this by bounded enumeration
+  // of a static 2D fragment; unsupported or replicated mappings use normal
+  // copy.
+  PrimExpr register_base = Integer(0);
+  PrimExpr extent = local_tensor->shape[0];
+  if (!is_full_range) {
+    // 枚举域取**布局的输入形状**（fragment 的逻辑形状），不要取
+    // local_tensor->shape —— 后者随 lowering 阶段有时已经是每线程的物理
+    // 一维形状（LDSM 方向就是），拿它当逻辑域会直接判成不支持。
+    const Array<PrimExpr> logical_shape = local_layout->InputShape();
+    if (logical_shape.size() != 2 || local_region.size() != 2 ||
+        !analyzer->CanProveEqual(local_layout->ReplicateExtent(), 1))
       return LowerNormal(op, lower_args, analyzer);
+    int64_t shape[2], origin[2], size[2];
+    for (int d = 0; d < 2; ++d) {
+      auto sh = analyzer->Simplify(logical_shape[d]);
+      auto lo = analyzer->Simplify(local_region[d]->min);
+      auto sz = analyzer->Simplify(local_region[d]->extent);
+      if (!sh.as<IntImmNode>() || !lo.as<IntImmNode>() || !sz.as<IntImmNode>())
+        return LowerNormal(op, lower_args, analyzer);
+      shape[d] = sh.as<IntImmNode>()->value;
+      origin[d] = lo.as<IntImmNode>()->value;
+      size[d] = sz.as<IntImmNode>()->value;
+      if (shape[d] <= 0 || shape[d] > 64 || origin[d] < 0 || size[d] <= 0 ||
+          origin[d] + size[d] > shape[d])
+        return LowerNormal(op, lower_args, analyzer);
+    }
+    std::map<int64_t, std::set<int64_t>> full, selected;
+    for (int64_t i = 0; i < shape[0]; ++i) {
+      for (int64_t j = 0; j < shape[1]; ++j) {
+        Array<PrimExpr> coord{Integer(i), Integer(j)};
+        auto thread = analyzer->Simplify(
+            local_layout->ForwardThread(coord, std::nullopt));
+        auto reg = analyzer->Simplify(local_layout->Forward(coord)[0]);
+        if (!thread.as<IntImmNode>() || !reg.as<IntImmNode>())
+          return LowerNormal(op, lower_args, analyzer);
+        int64_t t = thread.as<IntImmNode>()->value;
+        int64_t r = reg.as<IntImmNode>()->value;
+        if (r < 0 || !full[t].insert(r).second)
+          return LowerNormal(op, lower_args, analyzer);
+        if (i >= origin[0] && i < origin[0] + size[0] &&
+            j >= origin[1] && j < origin[1] + size[1])
+          selected[t].insert(r);
+      }
+    }
+    if (selected.empty() || selected.size() != full.size())
+      return LowerNormal(op, lower_args, analyzer);
+    int64_t base = *selected.begin()->second.begin();
+    int64_t count = selected.begin()->second.size();
+    if (base % elems_per_reg || count % elems_per_reg)
+      return LowerNormal(op, lower_args, analyzer);
+    for (const auto &entry : selected) {
+      const auto &regs = entry.second;
+      if (static_cast<int64_t>(regs.size()) != count || *regs.begin() != base ||
+          *regs.rbegin() != base + count - 1)
+        return LowerNormal(op, lower_args, analyzer);
+    }
+    register_base = Integer(base);
+    extent = Integer(count);
   }
 
-  PrimExpr extent = local_tensor->shape[0];
   int num = 1;
   if (analyzer->CanProveEqual(FloorMod(extent, elems_per_reg * 4), 0))
     num = 4;
@@ -1280,14 +1397,14 @@ Stmt Copy::LowerLDSM(const CopyNode &op, const LowerArgs &lower_args,
   PrimExpr warp = FloorDiv(norm_thread_index, 32) * 32;
   if (!is_transposed) {
     auto local_index = analyzer->Simplify(
-        local_iter * elems_per_reg * num +
+        register_base + local_iter * elems_per_reg * num +
         elems_per_reg * FloorMod(FloorDiv(norm_thread_index, 8), num));
     auto thread_index =
         analyzer->Simplify(warp + FloorMod(norm_thread_index, 8) * 4);
     shared_coords = inv->Forward({local_index, thread_index});
   } else {
     auto local_index = analyzer->Simplify(
-        local_iter * elems_per_reg * num +
+        register_base + local_iter * elems_per_reg * num +
         elems_per_reg * FloorMod(FloorDiv(norm_thread_index, 8), num) +
         FloorMod(norm_thread_index, elems_per_reg));
     auto thread_index = analyzer->Simplify(
@@ -1295,6 +1412,37 @@ Stmt Copy::LowerLDSM(const CopyNode &op, const LowerArgs &lower_args,
     shared_coords = inv->Forward({local_index, thread_index});
   }
   shared_coords.pop_back();
+  if (!is_full_range) {
+    if (shared_coords.size() != local_region.size())
+      return LowerNormal(op, lower_args, analyzer);
+    for (size_t d = 0; d < shared_coords.size(); ++d)
+      shared_coords.Set(
+          d, analyzer->Simplify(shared_coords[d] - local_region[d]->min));
+  }
+  // shared_coords 只覆盖被拷贝 tile 自己的逻辑维（由 fragment 布局的逆产出）。
+  // 把它扩成 shared buffer 的全维坐标：extent==1 的维贡献自己的 min，其余
+  // 维各消耗一个 tile 坐标并加上 min —— 与 CopyNode::MakeIndices 同形。
+  {
+    const Array<Range> &shared_region = is_ldmatrix ? src_range : dst_range;
+    Array<PrimExpr> full_coords;
+    size_t next = 0;
+    for (size_t i = 0; i < shared_region.size(); ++i) {
+      if (is_one(shared_region[i]->extent)) {
+        full_coords.push_back(shared_region[i]->min);
+      } else {
+        if (next >= shared_coords.size()) {
+          // tile 维数与 fragment 逆的输出维数不一致，保守退回。
+          return LowerNormal(op, lower_args, analyzer);
+        }
+        full_coords.push_back(shared_region[i]->min + shared_coords[next]);
+        ++next;
+      }
+    }
+    if (next != shared_coords.size()) {
+      return LowerNormal(op, lower_args, analyzer);
+    }
+    shared_coords = full_coords;
+  }
   PrimExpr shared_addr = Call(
       DataType::Handle(), tl::access_ptr(),
       {BufferLoad(shared_tensor, shared_coords), PrimExpr(elems_per_reg * num),
@@ -1307,7 +1455,8 @@ Stmt Copy::LowerLDSM(const CopyNode &op, const LowerArgs &lower_args,
     }
     PrimExpr local_addr =
         Call(DataType::Handle(), tl::access_ptr(),
-             {BufferLoad(local_tensor, {local_iter * 2 * num}),
+             {BufferLoad(local_tensor,
+                         {register_base + local_iter * 2 * num}),
               PrimExpr(2 * num), make_const(DataType::Int(32), 2)});
     args.push_back(local_addr);
   } else {
@@ -1315,8 +1464,9 @@ Stmt Copy::LowerLDSM(const CopyNode &op, const LowerArgs &lower_args,
       Array<PrimExpr> values;
       for (int j = 0; j < elems_per_reg; ++j) {
         PrimExpr value =
-            BufferLoad(local_tensor, {local_iter * elems_per_reg * num +
-                                      elems_per_reg * i + j});
+            BufferLoad(local_tensor,
+                       {register_base + local_iter * elems_per_reg * num +
+                        elems_per_reg * i + j});
         if (local_tensor->dtype != shared_tensor->dtype) {
           value = Cast(shared_tensor->dtype, value);
         }
@@ -1642,6 +1792,14 @@ Stmt Copy::LowerTmem(const CopyNode &op, const LowerArgs &lower_args,
             /*access_mask=*/is_ld ? 2 : 1, DataType::Handle(),
             /*content_lanes=*/1, /*offset=*/issue_reg_offset,
             PrimExpr(static_cast<int>(vals_per_issue))));
+        // 默认**不**发 per-issue 的 tcgen05.wait::{ld,st}：本项目的 kernel 自己
+        // 在循环之后放一条 fence_view_async_tmem_{load,store}，逐条 fence 是纯
+        // 开销。要逐条 fence 的 kernel 显式写 `annotations={"tmem_fence": True}`。
+        bool tmem_fence = false;
+        if (auto f = op.annotations.Get("tmem_fence")) {
+          tmem_fence = *as_const_int(Downcast<PrimExpr>(f.value())) != 0;
+        }
+        args.push_back(Bool(tmem_fence));
         calls.push_back(Evaluate(Call(
             DataType::Handle(), is_ld ? tcgen05_ld() : tcgen05_st(), args)));
       }
@@ -1853,7 +2011,7 @@ Stmt Copy::LowerBulk(const CopyNode &op, const LowerArgs &lower_args,
   desc.data_type =
       TensorMapDataTypeForTMA(global_tensor->dtype, shared_tensor->dtype);
   desc.global_addr = global_tensor->data;
-  desc.l2_promotion = static_cast<int>(CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+  desc.l2_promotion = GetL2Promotion(op);
   desc.oob_fill = static_cast<int>(CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   desc.interleave = static_cast<int>(CU_TENSOR_MAP_INTERLEAVE_NONE);
 
@@ -2308,7 +2466,19 @@ Stmt Copy::LowerBulk(const CopyNode &op, const LowerArgs &lower_args,
     Stmt barrier_before_tma_stmt;
     Optional<Stmt> barrier_after_tma_stmt = std::nullopt;
     if (GetIsTmaCopy(op)) {
-      if (is_cluster_barrier) {
+      // 默认**不**自动发 `mbarrier.expect_tx`：由调用方用一条
+      // `arrive_expect_tx(总字节)` 统一声明。TMA 的
+      // `cp.async.bulk.tensor….mbarrier::complete_tx::bytes` 只**完成**事务，
+      // 期望值本来就该由那一条指令声明（flashinfer
+      // `flashkda_bf16_fused_m128.cu:1764/1769/3317` 同形）。要让 copy 自己发
+      // 的 kernel 显式写 `annotations={"emit_expect_tx": 1}`。
+      bool emit_expect_tx = false;
+      if (auto v = annotations.Get("emit_expect_tx")) {
+        emit_expect_tx = Downcast<IntImm>(v.value())->value != 0;
+      }
+      if (!emit_expect_tx) {
+        // barrier_before_tma_stmt 保持为空
+      } else if (is_cluster_barrier) {
         PrimExpr cluster_total_bytes =
             total_bytes * IntImm(DataType::Int(32), lower_args.cluster_size);
         Stmt expect_stmt =
@@ -2337,14 +2507,19 @@ Stmt Copy::LowerBulk(const CopyNode &op, const LowerArgs &lower_args,
           DataType::Handle(), builtin::ptx_arrive_barrier(), {mbar_handle}));
     }
 
-    Array<Stmt> producer_seq{barrier_before_tma_stmt, tma_copy};
+    Array<Stmt> producer_seq;
+    // barrier_before_tma_stmt 在 `emit_expect_tx: 0` 时为空，不能塞进序列
+    if (barrier_before_tma_stmt.defined())
+      producer_seq.push_back(barrier_before_tma_stmt);
+    producer_seq.push_back(tma_copy);
     if (barrier_after_tma_stmt.defined()) {
       producer_seq.push_back(barrier_after_tma_stmt.value());
     }
 
+    // 抑制 expect_tx 且无 after-arrive 时序列只剩一条，SeqStmt 不接受单元素。
     Stmt producer = IfThenElse(
         MakeTmaLeaderCondition(GetLeaderScopeThreads(op, lower_args)),
-        SeqStmt(producer_seq));
+        producer_seq.size() == 1 ? producer_seq[0] : SeqStmt(producer_seq));
 
     if (GetIsTmaCopy(op)) {
       return producer;
@@ -2390,13 +2565,22 @@ Stmt Copy::LowerBulkGather4(const CopyNode &op, const LowerArgs &lower_args,
   Buffer global_tensor = is_load ? op.src : op.dst;
   Buffer shared_tensor = is_load ? op.dst : op.src;
   Buffer shared_tensor_unmapped = shared_tensor;
+  const Array<Range> &shared_range = is_load ? op.dst_range : op.src_range;
 
   ICHECK_EQ(global_tensor->shape.size(), 2u);
-  ICHECK_EQ(shared_tensor->shape.size(), 2u);
-  auto shared_lead = as_const_int(shared_tensor->shape[0]);
+  ICHECK_GE(shared_tensor->shape.size(), 2u);
+  ICHECK_EQ(shared_range.size(), shared_tensor->shape.size());
+  size_t srank = shared_range.size();
+  for (size_t i = 0; i + 2 < srank; ++i) {
+    auto ext = as_const_int(shared_range[i]->extent);
+    ICHECK(ext != nullptr && *ext == 1)
+        << "tma_gather4/scatter4 leading shared slice dim " << i
+        << " must have extent 1, got " << shared_range[i]->extent;
+  }
+  auto shared_lead = as_const_int(shared_range[srank - 2]->extent);
   ICHECK(shared_lead != nullptr && *shared_lead == 4)
-      << "tma_gather4/scatter4 shared tile leading dim must be 4, got "
-      << shared_tensor->shape[0];
+      << "tma_gather4/scatter4 shared tile row extent must be 4, got "
+      << shared_range[srank - 2]->extent;
   ICHECK_EQ(global_tensor->dtype, shared_tensor->dtype);
 
   Array<PrimExpr> rows = GetGather4Rows(op);
@@ -2440,7 +2624,7 @@ Stmt Copy::LowerBulkGather4(const CopyNode &op, const LowerArgs &lower_args,
   // row coordinates and materializes them into 4 logical rows of the shared
   // tile. Setting box[1]=4 here would describe a contiguous 4-row strip; the
   // gather4 unrolling would then read OOB → CUDA_ERROR_ILLEGAL_INSTRUCTION.
-  PrimExpr K_box = shared_tensor->shape[1];
+  PrimExpr K_box = shared_range[srank - 1]->extent;
   if (auto k = as_const_int(K_box)) {
     int64_t k_bytes = TMABytesFromElements(*k, shared_tensor->dtype);
     ICHECK(k_bytes % 16 == 0)
@@ -2451,7 +2635,7 @@ Stmt Copy::LowerBulkGather4(const CopyNode &op, const LowerArgs &lower_args,
   desc.smem_stride = {IntImm(DataType::Int(32), 1),
                       IntImm(DataType::Int(32), 1)};
   desc.interleave = static_cast<int>(CU_TENSOR_MAP_INTERLEAVE_NONE);
-  desc.l2_promotion = static_cast<int>(CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+  desc.l2_promotion = GetL2Promotion(op);
   desc.oob_fill = static_cast<int>(CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
 
   Layout shared_layout;
@@ -2461,16 +2645,44 @@ Stmt Copy::LowerBulkGather4(const CopyNode &op, const LowerArgs &lower_args,
     shared_tensor = lower_args.buffer_remap.at(shared_tensor);
   }
   desc.swizzle = static_cast<int>(CU_TENSOR_MAP_SWIZZLE_NONE);
+  PrimExpr smem_elem_offset = IntImm(DataType::Int(32), 0);
+  bool offset_computed = false;
   if (shared_layout.defined() && shared_layout->InputDim() >= 2) {
-    SwizzleMode mode = DetectSwizzleMode(shared_layout, shared_tensor_unmapped);
-    if (mode == SwizzleMode::Swizzle32B()) {
-      desc.swizzle = static_cast<int>(CU_TENSOR_MAP_SWIZZLE_32B);
-    } else if (mode == SwizzleMode::Swizzle64B()) {
-      desc.swizzle = static_cast<int>(CU_TENSOR_MAP_SWIZZLE_64B);
-    } else if (mode == SwizzleMode::Swizzle128B()) {
-      desc.swizzle = static_cast<int>(CU_TENSOR_MAP_SWIZZLE_128B);
+    TMASharedLayoutAnalysis layout_analysis =
+        AnalyzeTMASharedLayout(shared_layout, shared_tensor_unmapped->dtype);
+    if (layout_analysis.encoding.has_value()) {
+      const TMASharedLayoutEncoding &enc = layout_analysis.encoding.value();
+      desc.swizzle = enc.swizzle_mode.CanonicalOrdinal();
+      auto smem_plain = enc.composed->layout;
+      Array<cute::IntTuple> coords;
+      coords.reserve(srank);
+      for (size_t i = 0; i < srank; ++i) {
+        coords.push_back(cute::IntTuple(shared_range[i]->min));
+      }
+      smem_elem_offset = cute::AsConstOrPrimExpr(
+          smem_plain(cute::IntTupleTuple(std::move(coords))),
+          DataType::Int(32));
+      offset_computed = true;
+    } else {
+      SwizzleMode mode =
+          DetectSwizzleMode(shared_layout, shared_tensor_unmapped);
+      if (mode == SwizzleMode::Swizzle32B()) {
+        desc.swizzle = static_cast<int>(CU_TENSOR_MAP_SWIZZLE_32B);
+      } else if (mode == SwizzleMode::Swizzle64B()) {
+        desc.swizzle = static_cast<int>(CU_TENSOR_MAP_SWIZZLE_64B);
+      } else if (mode == SwizzleMode::Swizzle128B()) {
+        desc.swizzle = static_cast<int>(CU_TENSOR_MAP_SWIZZLE_128B);
+      }
     }
   }
+  if (!offset_computed) {
+    PrimExpr stride = IntImm(DataType::Int(32), 1);
+    for (int i = static_cast<int>(srank) - 1; i >= 0; --i) {
+      smem_elem_offset = smem_elem_offset + shared_range[i]->min * stride;
+      stride = stride * shared_tensor_unmapped->shape[i];
+    }
+  }
+  smem_elem_offset = analyzer->Simplify(smem_elem_offset);
   if (auto k = as_const_int(K_box)) {
     int64_t k_bytes = TMABytesFromElements(*k, shared_tensor->dtype);
     int max_bytes = 0;
@@ -2495,7 +2707,7 @@ Stmt Copy::LowerBulkGather4(const CopyNode &op, const LowerArgs &lower_args,
   PrimExpr total_elements = 4 * K_box;
   PrimExpr smem_addr =
       shared_tensor.access_ptr(is_load ? 2 : 1, DataType::Handle(), 1,
-                               IntImm(DataType::Int(32), 0), total_elements);
+                               smem_elem_offset, total_elements);
 
   Array<PrimExpr> args;
   args.push_back(create_descriptor);
@@ -2511,10 +2723,19 @@ Stmt Copy::LowerBulkGather4(const CopyNode &op, const LowerArgs &lower_args,
     args.push_back(r);
   args.push_back(IntImm(DataType::Int(32), GetEvictionPolicy(op)));
 
+  Map<String, ObjectRef> call_ann;
+  if (is_load && op.annotations.count("use_2cta")) {
+    if (const auto *iv = op.annotations.Get("use_2cta")->as<IntImmNode>()) {
+      if (iv->value != 0) {
+        call_ann.Set("use_2cta", IntImm(DataType::Int(32), 1));
+      }
+    }
+  }
+
   // Fire-and-forget: caller manages mbarrier_expect_tx / wait (loads) and
   // tma_store_arrive / wait (stores), and the leader-thread guard.
   auto tl_op = is_load ? tma_load_gather4() : tma_store_scatter4();
-  return Evaluate(Call(DataType::Handle(), tl_op, args));
+  return Evaluate(Call(DataType::Handle(), tl_op, args, call_ann));
 }
 
 Stmt Copy::LowerBulk1D(const CopyNode &op, const LowerArgs &lower_args,

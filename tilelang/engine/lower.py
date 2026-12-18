@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+import os
 import tilelang.transform
 from tilelang import tvm as tvm
 from tvm import tirx
@@ -111,7 +112,7 @@ def tilelang_callback_cuda_compile(code, target, pass_config=None):
 
     # Read pass-config keys (string-valued) like in jit.adapter.libgen.compile_lib
     cfg = pass_config or {}
-    enable_fast_math = bool(cfg.get(PassConfigKey.TL_ENABLE_FAST_MATH, False))
+    enable_fast_math = bool(cfg.get(PassConfigKey.TL_ENABLE_FAST_MATH, True))
 
     ptxas_usage_level = cfg.get(PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL, None)
     if ptxas_usage_level is not None:
@@ -243,6 +244,13 @@ def _prepare_device_codegen_mod(device_mod: tvm.IRModule) -> tvm.IRModule:
     device_mod = tilelang.transform.LowerIntrin()(device_mod)
     device_mod = tirx.transform.Simplify()(device_mod)
     device_mod = tilelang.transform.HoistBroadcastValues()(device_mod)
+    # KDA 实验：shared 访问的 swizzle 地址在每个访问点都被完整重算 ——
+    # ncu 显示 ALU 指令比 flashinfer 多 14.8%（1098.5M vs 956.8M），
+    # 折算 ~90 条/线程/工作 chunk ≈ 5 个 swizzle 访问点 × 18 条地址算术。
+    # flashinfer 手写时把 base 存寄存器、循环内只加常量偏移。
+    # 这里试着开 TVM 现成的 CSE。
+    if os.environ.get("TL_ENABLE_CSE", "0") == "1":
+        device_mod = tirx.transform.CommonSubexprElim()(device_mod)
     return device_mod
 
 

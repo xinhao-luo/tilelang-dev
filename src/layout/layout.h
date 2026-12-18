@@ -328,6 +328,15 @@ ffi::Optional<Layout> MergeSwizzleLayouts(const Layout &layout1,
 namespace attr {
 // BlockAttr, Containing the layout for all the buffers in the block
 constexpr const char *kLayoutMap = "layout_map";
+// BlockAttr, storage Vars whose aliases (buffers sharing one data Var, e.g.
+// made with T.view) are laid out independently.  Normally every alias of a
+// storage must agree on one layout; that makes it impossible to reinterpret a
+// buffer for a consumer with different requirements -- a TMA-filled tile needs
+// its innermost box to equal the swizzle granularity, an MMA operand over the
+// same bytes needs another granularity.  Listing the storage here says the
+// author has arranged the aliases' live ranges not to overlap, so each may take
+// the layout inference would give it on its own.
+constexpr const char *kAliasDisjoint = "alias_disjoint";
 // ForAttr, Containing the parallel loop layout for a parallel for loop
 constexpr const char *kParallelLoopLayout = "parallel_loop_layout";
 // ForAttr, Containing the predicate for a parallel for loop

@@ -82,6 +82,17 @@ static constexpr const char *kDisableDataRaceCheck =
     "tl.disable_data_race_check";
 static constexpr const char *kDisableThreadStorageSync =
     "tl.disable_thread_storage_sync";
+
+/*!
+ * \brief Omit the minBlocksPerMultiprocessor argument of __launch_bounds__.
+ *
+ * That argument makes ptxas budget registers statically for the requested
+ * occupancy, which defeats the runtime redistribution a warp-specialized
+ * kernel performs with setmaxnreg (on the KDA prefill kernel it was the
+ * difference between 200/276 bytes of spill and 20/20). Off by default:
+ * dropping it unconditionally relaxes every other kernel's register budget
+ * and was measured to break test_tilelang_language_eager_jit's gemm.
+ */
 static constexpr const char *kForceLetInline = "tl.force_let_inline";
 static constexpr const char *kDisableOutOfBoundWarning =
     "tl.disable_out_of_bound_warning";

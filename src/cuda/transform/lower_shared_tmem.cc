@@ -405,6 +405,47 @@ private:
           tmem_call_ann.Set("use_2cta", IntImm(DataType::Int(32), 1));
         }
       }
+    } else {
+      bool detected_2cta = false;
+      PostOrderVisit(op->body, [&](const ObjectRef &node) {
+        if (detected_2cta)
+          return;
+        const auto *call = node.as<CallNode>();
+        if (!call)
+          return;
+        if (call->annotations.count("use_2cta")) {
+          if (const auto *i =
+                  call->annotations.Get("use_2cta")->as<IntImmNode>()) {
+            if (i->value != 0) {
+              detected_2cta = true;
+              return;
+            }
+          }
+        }
+        size_t idx = static_cast<size_t>(-1);
+        if (call->op.same_as(tl::ptx_tcgen05_cp_tile()) &&
+            call->args.size() > 4) {
+          idx = 4;
+        } else if ((call->op.same_as(tl::ptx_tcgen05_mma_ss()) ||
+                    call->op.same_as(tl::ptx_tcgen05_mma_ss_group())) &&
+                   call->args.size() > 14) {
+          idx = 14;
+        } else if ((call->op.same_as(tl::ptx_tcgen05_mma_ts()) ||
+                    call->op.same_as(tl::ptx_tcgen05_mma_ts_group())) &&
+                   call->args.size() > 13) {
+          idx = 13;
+        }
+        if (idx != static_cast<size_t>(-1)) {
+          if (const auto *i = call->args[idx].as<IntImmNode>()) {
+            if (i->value != 0) {
+              detected_2cta = true;
+            }
+          }
+        }
+      });
+      if (detected_2cta) {
+        tmem_call_ann.Set("use_2cta", IntImm(DataType::Int(32), 1));
+      }
     }
 
     /*
@@ -449,6 +490,7 @@ private:
         const Buffer &buffer = tmem_buffers[member];
         var_remap_.Set(buffer->data, arena_data);
         buffer_remap_.Set(buffer, arena_buffer);
+        arena_buffer_by_data_[buffer->data] = arena_buffer;
         tmem_col_offsets_[buffer->data] = placements[member].col_offset;
         tmem_num_cols_allocated_[buffer->data] = arena.num_cols_allocated;
         tmem_call_annotations_[buffer->data] = tmem_call_ann;
@@ -609,10 +651,13 @@ private:
       auto new_buffer = buffer_remap_[load->buffer];
       return BufferLoad(new_buffer, {0}) + GetArenaTmemOffset(buffer, indices);
     } else if (var_remap_.count(buffer->data)) {
-      auto new_buffer = Buffer(
-          var_remap_[buffer->data], tmem_dtype_, buffer->shape, buffer->strides,
-          buffer->elem_offset, buffer->name, buffer->data_alignment,
-          buffer->offset_factor, buffer->buffer_type);
+      // A dtype/shape-changing T.view is not itself an alloc_buffer, so it
+      // reaches this path through the allocation's shared data Var.  Load the
+      // one-word arena buffer; retaining the view's rank here and indexing it
+      // with {0} creates an invalid BufferLoad.
+      ICHECK(arena_buffer_by_data_.count(buffer->data))
+          << "Missing TMEM arena buffer for alias " << buffer->name;
+      auto new_buffer = arena_buffer_by_data_.at(buffer->data);
       return BufferLoad(new_buffer, {0}) + GetArenaTmemOffset(buffer, indices);
     }
     return load;
@@ -793,6 +838,8 @@ private:
   Map<Var, Var> var_remap_;
   Map<Var, Buffer> buffer_data_to_buffer_;
   Map<Buffer, Buffer> buffer_remap_;
+  std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual>
+      arena_buffer_by_data_;
   // Mapping from data Var of a Buffer to Buffer, for lookup
   std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual> buffer_map_;
   std::unordered_map<Var, int, ObjectPtrHash, ObjectPtrEqual>

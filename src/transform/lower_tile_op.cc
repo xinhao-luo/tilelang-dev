@@ -30,6 +30,7 @@
 #include "arith/ir_mutator_with_analyzer.h"
 #include "common/mbarrier.h"
 #include "common/pipeline_utils.h"
+#include "common/storage_size.h"
 #include "layout_reducer.h"
 #include "loop_partition.h"
 
@@ -82,6 +83,7 @@ static Buffer makeBufferWithLayout(const Buffer &buffer, const Layout &layout,
     if (replicate_extent > 1) {
       output_shape.insert(output_shape.begin(), replicate_extent);
     }
+
   }
   return Buffer(new_var, buffer->dtype, output_shape, {}, buffer->elem_offset,
                 buffer->name, buffer->data_alignment, buffer->offset_factor,
@@ -188,6 +190,46 @@ private:
 
   Map<Buffer, Buffer> remap_;
 };
+
+namespace {
+
+// 在 ptx 上下文（ptx_ldmatrix / ptx_stmatrix / ptx_mma 等）里，调用参数的索引
+// 是 MMA emitter 已经算好的**物理**偏移，不能再走 layout 重映射 —— 所以
+// LowerTileOpPass 对这些调用整个跳过不访问。但「跳过」跳过了头：fragment 的
+// 存储在 makeBufferWithLayout 里换了新的 data Var，allocation 也改挂到新 Var
+// 上，而 ptx 调用里的引用还是旧 Var，于是悬空，最后在
+// make_packed_api.cc:655 报 "variables are used, but are not passed in as API
+// arguments"。典型触发：把一个 fragment 用 T.view 取出扁平别名喂给 emitter
+// （fragment 侧要布局给 T.copy 用，emitter 侧要一维下标）。
+// 这里只把 data Var 换成重映射后的那个，索引一个字节都不动。
+// 只可能修好悬空引用，不可能造出新的：旧 Var 在换名之后本来就没有 allocation。
+class PtxDataVarRemap : public tirx::StmtExprMutator {
+public:
+  explicit PtxDataVarRemap(const Map<Var, Var> &var_remap)
+      : var_remap_(var_remap) {}
+
+  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+    auto load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
+    auto it = var_remap_.find(load->buffer->data);
+    if (it == var_remap_.end())
+      return load;
+    const Buffer &b = load->buffer;
+    Buffer nb((*it).second, b->dtype, b->shape, b->strides, b->elem_offset,
+              b->name, b->data_alignment, b->offset_factor, b->buffer_type);
+    return BufferLoad(nb, load->indices);
+  }
+
+  PrimExpr VisitExpr_(const VarNode *op) final {
+    auto var = GetRef<Var>(op);
+    auto it = var_remap_.find(var);
+    return it == var_remap_.end() ? var : (*it).second;
+  }
+
+private:
+  Map<Var, Var> var_remap_;
+};
+
+} // namespace
 
 class LowerTileOpPass : arith::IRMutatorWithAnalyzer {
 public:
@@ -346,6 +388,27 @@ private:
     auto block_ptr = block.CopyOnWrite();
     for (size_t i = 0; i < block->alloc_buffers.size(); i++) {
       auto buffer = block->alloc_buffers[i];
+      auto original_alloc = op->alloc_buffers[i];
+      // Layout annotations on several aliases share one remapped data Var.
+      // The alias chosen for body rewriting can have a smaller physical output
+      // shape than the owning arena.  Never let that shrink the allocation.
+      if (IsSharedBuffer(original_alloc) &&
+          var_remap_.count(original_alloc->data)) {
+        auto original_bytes =
+            as_const_int(GetBufferStorageSizeBytes(original_alloc));
+        auto current_bytes = as_const_int(GetBufferStorageSizeBytes(buffer));
+        if (original_bytes && current_bytes &&
+            *original_bytes > *current_bytes) {
+          Buffer storage_owner(
+              var_remap_[original_alloc->data], original_alloc->dtype,
+              original_alloc->shape, original_alloc->strides,
+              original_alloc->elem_offset, original_alloc->name,
+              original_alloc->data_alignment, original_alloc->offset_factor,
+              original_alloc->buffer_type);
+          block_ptr->alloc_buffers.Set(i, storage_owner);
+          continue;
+        }
+      }
       if (buffer_remap_.count(buffer)) {
         block_ptr->alloc_buffers.Set(i, buffer_remap_[buffer]);
       } else if (IsFragmentBuffer(buffer)) {
@@ -363,6 +426,18 @@ private:
                        buffer->elem_offset, buffer->name,
                        buffer->data_alignment, buffer->offset_factor,
                        buffer->buffer_type);
+        buffer_remap_.Set(buffer, new_buf);
+        block_ptr->alloc_buffers.Set(i, new_buf);
+      } else if (var_remap_.count(buffer->data)) {
+        // A strided/sub-region alias can carry a layout while the owning arena
+        // deliberately has none (T.annotate_alias_disjoint).  The alias layout
+        // still remaps their shared data Var; keep the allocation attached to
+        // that remapped Var so it remains the storage owner after lowering.
+        Buffer new_buf(
+            var_remap_[buffer->data], buffer->dtype, buffer->shape,
+            buffer->strides, buffer->elem_offset, buffer->name,
+            buffer->data_alignment, buffer->offset_factor,
+            buffer->buffer_type);
         buffer_remap_.Set(buffer, new_buf);
         block_ptr->alloc_buffers.Set(i, new_buf);
       }
@@ -484,7 +559,22 @@ private:
 
       // Check if this buffer has a layout
       if (!layout_map_.count(original_buffer)) {
-        return result; // No layout, no transformation needed
+        // The allocated owner of an aliased arena has no layout of its own.
+        // Access-pointer intrinsics, however, carry only the common data Var.
+        // Recover the logical alias from its declared elem_offset so descriptor
+        // initialization can use the same remapped arena pointer.
+        for (const auto &[candidate, candidate_layout] : layout_map_) {
+          if (!candidate->data.same_as(buffer_var) &&
+              !candidate->data.same_as(original_buffer->data))
+            continue;
+          if (analyzer_->CanProveEqual(candidate->elem_offset,
+                                       access_ptr_call->args[2])) {
+            original_buffer = candidate;
+            break;
+          }
+        }
+        if (!layout_map_.count(original_buffer))
+          return result; // No layout, no transformation needed
       }
 
       Layout layout = layout_map_[original_buffer];
@@ -725,9 +815,20 @@ private:
     if (op->op.same_as(tl::tma_load()) ||
         op->op.same_as(tl::tma_load_im2col()) ||
         op->op.same_as(tl::tma_load_multicast()) ||
-        op->op.same_as(tl::tma_store())) {
+        op->op.same_as(tl::tma_load_gather4()) ||
+        op->op.same_as(tl::tma_store()) ||
+        op->op.same_as(tl::tma_store_scatter4())) {
       // skip tma related calls, as they were transformed implicitly.
       has_tma_ = true;
+      in_tma_context_ = true;
+      auto call = Downcast<Call>(IRMutatorWithAnalyzer::VisitExpr_(op));
+      in_tma_context_ = false;
+      return call;
+    }
+    if (op->op.same_as(tl::initialize_tcgen05_descriptor())) {
+      // The macro has already converted the logical operand slice into the
+      // descriptor's base pointer plus byte offset.  As with TMA, retain those
+      // physical offsets and only redirect an aliased pointer to its arena.
       in_tma_context_ = true;
       auto call = Downcast<Call>(IRMutatorWithAnalyzer::VisitExpr_(op));
       in_tma_context_ = false;
@@ -741,7 +842,10 @@ private:
     }
 
     if (is_ptx_) {
-      return Downcast<Call>(op);
+      // 索引保持物理形态，只把 data Var 换到重映射后的存储上（见
+      // PtxDataVarRemap 的说明）。
+      return Downcast<Call>(
+          PtxDataVarRemap(var_remap_)(GetRef<PrimExpr>(op)));
     }
 
     // Handle ptx_ldmatrix
@@ -985,6 +1089,15 @@ private:
       if (buffer_remap_.count(buffer))
         return buffer_remap_[buffer]->data;
     }
+    // 同一个 data Var 上可以挂多个别名 buffer（T.view）。
+    // buffer_data_to_buffer_ 只记得其中一个；若那一个没有 layout、因而不在
+    // buffer_remap_ 里，这里就会把旧 Var 原样放回去 —— 而 fragment 的存储
+    // 已经在上面换成了新 Var，于是裸 `.data` 引用（MMA emitter 传给
+    // mma_atom 的正是它）悬空，表现为 make_packed_api.cc:655
+    // "variables are used, but are not passed in as API arguments"。
+    // var_remap_ 是按 data Var 记的，正好补上这一格。
+    if (var_remap_.count(var))
+      return var_remap_[var];
     return var;
   }
 

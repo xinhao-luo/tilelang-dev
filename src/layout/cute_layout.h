@@ -398,6 +398,9 @@ public:
 
   // Compose with a column-major layout of this shape.
   TVM_DLL Layout WithShape(const IntTuple &shape) const;
+  // Non-throwing WithShape: nullopt when `shape` does not tile cleanly across
+  // this layout's modes (CuTe's composition precondition).
+  TVM_DLL Optional<Layout> TryWithShape(const IntTuple &shape) const;
 
   // Parse the CuTe spelling "shape:stride" (the inverse of Print).
   TVM_DLL static Layout Parse(const ffi::String &text);

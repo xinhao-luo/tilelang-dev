@@ -709,7 +709,14 @@ Fragment ParallelOpNode::ComputeLoopLayoutFromBuffer(
   Fragment result;
 
   if (IsCommonAccessIndice(buffer)) {
-    result = src_layout;
+    // 必须和 else 支一样绑线程范围。否则当访问下标恰好就是循环变量时
+    // （`frag[i, j]` 配 `T.Parallel(...)`），这里直接拿走 layout_map 里那份
+    // 0 基布局：在 thread_bounds->min != 0 的区域（warp specialization 的
+    // 非首个分组）里没有线程满足它的 forward_thread，整个填充循环被判死
+    // 并消除，寄存器保持未初始化 —— 而下游的 T.copy 因为自己做了
+    // norm_thread_index 归一化，照常发出 stmatrix，产物看着完全正常。
+    // BindThreadRange 是设置而非累加（layout.cc:784），所以无条件调用是幂等的。
+    result = src_layout->BindThreadRange(layout_args.thread_bounds);
   } else {
     Var rep("_rep");
     auto rep_iter =

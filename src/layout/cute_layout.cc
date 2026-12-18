@@ -992,15 +992,24 @@ IntTuple Unwrap(const IntTuple &t) {
 //      below).
 // rhs_stride is always a constant int or a ScaledBasis here; lhs shapes are
 // constant ints, lhs strides any leaf (const/dynamic/basis).
+// `ok`, when non-null, turns the two divisibility preconditions below from
+// hard ICHECKs into a reported failure: on a non-tiling composition it is set
+// to false and an empty Layout is returned. The public `Composition` passes
+// nullptr, so every existing caller keeps the assert. Only `TryComposition`
+// (used to ask "is this reshape representable?" without aborting) passes a
+// flag.
 Layout CompositionImpl(const IntTuple &lhs_shape, const IntTuple &lhs_stride,
-                       const IntTuple &rhs_shape, const IntTuple &rhs_stride) {
+                       const IntTuple &rhs_shape, const IntTuple &rhs_stride,
+                       bool *ok = nullptr) {
   // 1. rhs tuple: compose each child, preserving rhs's shape.
   if (IsTuple(rhs_shape)) {
     int64_t r = Rank(rhs_shape);
     Array<IntTuple> out_sh, out_st;
     for (int64_t i = 0; i < r; ++i) {
-      Layout sub =
-          CompositionImpl(lhs_shape, lhs_stride, rhs_shape[i], rhs_stride[i]);
+      Layout sub = CompositionImpl(lhs_shape, lhs_stride, rhs_shape[i],
+                                   rhs_stride[i], ok);
+      if (ok && !*ok)
+        return Layout();
       out_sh.push_back(sub->shape);
       out_st.push_back(sub->stride);
     }
@@ -1011,7 +1020,7 @@ Layout CompositionImpl(const IntTuple &lhs_shape, const IntTuple &lhs_stride,
     Array<int64_t> path = BasisPath(rhs_stride);
     return CompositionImpl(BasisGet(path, lhs_shape),
                            BasisGet(path, lhs_stride), rhs_shape,
-                           BasisValue(rhs_stride));
+                           BasisValue(rhs_stride), ok);
   }
   // 3. rhs stride 0: the whole rhs mode maps to one address.
   if (IsConst(rhs_stride) && AsConst(rhs_stride) == 0)
@@ -1035,9 +1044,14 @@ Layout CompositionImpl(const IntTuple &lhs_shape, const IntTuple &lhs_stride,
   int64_t rest_stride = AsConst(rhs_stride);
   for (int64_t i = 0; i < R - 1; ++i) {
     int64_t curr_shape = AsConst(lhs_shape[i]);
-    ICHECK(rest_stride % curr_shape == 0 || rest_stride < curr_shape)
-        << "Composition stride divisibility: rest_stride=" << rest_stride
-        << ", curr_shape=" << curr_shape;
+    if (!(rest_stride % curr_shape == 0 || rest_stride < curr_shape)) {
+      if (ok) {
+        *ok = false;
+        return Layout();
+      }
+      LOG(FATAL) << "Composition stride divisibility: rest_stride="
+                 << rest_stride << ", curr_shape=" << curr_shape;
+    }
     // How much of this lhs mode the current stride spans, and the stride left
     // over for the next mode.
     int64_t next_shape = CeilDiv(curr_shape, std::abs(rest_stride));
@@ -1047,9 +1061,14 @@ Layout CompositionImpl(const IntTuple &lhs_shape, const IntTuple &lhs_stride,
       rest_stride = next_stride; // nothing lands in this mode; carry on.
     } else {
       int64_t new_shape = std::min(next_shape, rest_shape);
-      ICHECK(rest_shape % new_shape == 0)
-          << "Composition shape divisibility: rest_shape=" << rest_shape
-          << ", new_shape=" << new_shape;
+      if (rest_shape % new_shape != 0) {
+        if (ok) {
+          *ok = false;
+          return Layout();
+        }
+        LOG(FATAL) << "Composition shape divisibility: rest_shape=" << rest_shape
+                   << ", new_shape=" << new_shape;
+      }
       res_shape.push_back(IntTuple(new_shape));
       res_stride.push_back(IntTuple(rest_stride) * lhs_stride[i]);
       rest_shape /= new_shape;
@@ -1081,6 +1100,25 @@ Layout Composition(const Layout &lhs, const Layout &rhs) {
   Layout flat_lhs = CoalesceXProfile(lhs, Coprofile(rhs->stride));
   return CompositionImpl(flat_lhs->shape, flat_lhs->stride, rhs->shape,
                          rhs->stride);
+}
+
+// Non-throwing sibling of `Composition`: returns nullopt when the rhs mode
+// does not tile cleanly across the lhs modes (CuTe's composition precondition),
+// instead of aborting. Used to ask whether a reshape is representable before
+// committing to it; the throwing `Composition` is untouched.
+Optional<Layout> TryComposition(const Layout &lhs, const Layout &rhs) {
+  ICHECK(lhs.defined() && rhs.defined()) << "TryComposition on a null Layout";
+  Layout flat_lhs = CoalesceXProfile(lhs, Coprofile(rhs->stride));
+  bool ok = true;
+  Layout res = CompositionImpl(flat_lhs->shape, flat_lhs->stride, rhs->shape,
+                               rhs->stride, &ok);
+  if (!ok)
+    return std::nullopt;
+  return res;
+}
+
+Optional<Layout> Layout::TryWithShape(const IntTuple &shape) const {
+  return TryComposition(*this, MakeColumnMajorLayout(shape));
 }
 
 Layout Coalesce(const Layout &layout, int64_t max_extent) {
@@ -2080,6 +2118,68 @@ Tuple<IntTuple, Layout> Restrict(const Layout &layout,
   return Tuple<IntTuple, Layout>(offset, MakeLayout(sub_modes));
 }
 
+// Descriptor-oriented sibling of `Restrict`.
+//
+// A UMMA shared-memory descriptor carries only the *tiling* (LBO/SBO/swizzle) —
+// it has no shape field; the operand's logical extents live in the MMA
+// instruction descriptor. So a legal operand may cover a region that the
+// tiling does not divide (FlashKDA reads N=160 out of a buffer tiled in 64-wide
+// panels: 2.5 panels). `Restrict` reshapes every mode to its region extent,
+// and that reshape is a CuTe composition, which is only defined on clean
+// tilings — so such an operand cannot be restricted.
+//
+// This variant keeps the region's *origin* (the affine evaluation, unchanged)
+// and reshapes each mode exactly as `Restrict` does whenever that is
+// representable. For a mode where it is not, it falls back to the mode's full
+// physical layout, and reports the mode index in `widened`. That fallback is
+// deliberately narrow:
+//   * the region must start at 0 on that mode (a non-zero origin under a
+//     non-dividing extent is not covered here), and
+//   * the extent must not exceed the mode's physical size.
+// Anything else still goes through the throwing `WithShape`, so uncovered
+// slices keep failing with CuTe's own message. The caller is responsible for
+// using the widened layout only to read tiling parameters, and for carrying
+// the logical extents separately.
+Tuple<IntTuple, Layout, Array<IntTuple>>
+RestrictForDescriptor(const Layout &layout, const Array<Range> &range) {
+  int64_t r = Rank(layout->shape);
+  ICHECK_EQ(static_cast<int64_t>(range.size()), r)
+      << "RestrictForDescriptor: region rank " << range.size()
+      << " != layout rank " << r;
+
+  Array<IntTuple> min_modes;
+  Array<Layout> sub_modes;
+  Array<IntTuple> widened; // logical mode indices that fell back to physical
+  int64_t sub_idx = 0;
+  for (int64_t i = 0; i < r; ++i) {
+    min_modes.push_back(range[i]->min);
+    const auto *ext_imm = range[i]->extent.as<IntImmNode>();
+    if (ext_imm && ext_imm->value == 1)
+      continue; // same skip as Restrict: extent-1 modes break canonical divide
+    Layout mode = layout[i];
+    Optional<Layout> exact = mode.TryWithShape(range[i]->extent);
+    if (exact.has_value()) {
+      sub_modes.push_back(exact.value());
+    } else {
+      const auto *min_imm = range[i]->min.as<IntImmNode>();
+      bool origin_at_zero = min_imm && min_imm->value == 0;
+      bool fits = ext_imm && ext_imm->value <= AsConst(Size(mode));
+      if (!(origin_at_zero && fits)) {
+        // Not covered: re-run the throwing path so CuTe's own precondition
+        // message is what the user sees.
+        sub_modes.push_back(mode.WithShape(range[i]->extent));
+      } else {
+        sub_modes.push_back(mode);
+        widened.push_back(IntTuple(sub_idx));
+      }
+    }
+    ++sub_idx;
+  }
+  IntTuple offset = layout(IntTupleTuple(min_modes));
+  Layout tile = sub_modes.empty() ? Layout(1, 0) : MakeLayout(sub_modes);
+  return Tuple<IntTuple, Layout, Array<IntTuple>>(offset, tile, widened);
+}
+
 namespace {
 
 // Stream any Print-able object into a String (for the __ffi_repr__ hooks).
@@ -2290,6 +2390,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("tl.cute.composed_layout_from_tilelang",
            [](const tvm::tl::Layout &layout) {
              return ComposedLayoutFromTileLang(layout);
+           })
+      .def("tl.cute.restrict_for_descriptor",
+           [](Layout layout, Array<Range> range) {
+             return RestrictForDescriptor(layout, range);
            })
       .def("tl.cute.restrict",
            [](const Layout &layout, const Array<Range> &range) {

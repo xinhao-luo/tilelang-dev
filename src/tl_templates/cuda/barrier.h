@@ -12,7 +12,7 @@ TL_DEVICE void mbarrier_init(uint64_t &smem_barrier, uint32_t arrive_count) {
   uint32_t smem_int_ptr = smem_ptr_to_uint(&smem_barrier);
   asm volatile("mbarrier.init.shared::cta.b64 [%1], %0;"
                :
-               : "r"(arrive_count), "r"(smem_int_ptr));
+               : "r"(arrive_count), "r"(smem_int_ptr) : "memory");
 }
 
 TL_DEVICE uint32_t mbarrier_try_wait(uint64_t &smem_barrier, int phase_bit) {
@@ -26,7 +26,7 @@ TL_DEVICE uint32_t mbarrier_try_wait(uint64_t &smem_barrier, int phase_bit) {
                "selp.b32 %0, 1, 0, P1; \n\t"
                "}"
                : "=r"(waitComplete)
-               : "r"(smem_int_ptr), "r"(phase_bit));
+               : "r"(smem_int_ptr), "r"(phase_bit) : "memory");
 
   return waitComplete;
 }
@@ -44,7 +44,7 @@ TL_DEVICE void mbarrier_wait(uint64_t &smem_barrier, int phase_bit) {
                "DONE: \n\t"
                "}"
                :
-               : "r"(smem_int_ptr), "r"(phase_bit), "r"(ticks));
+               : "r"(smem_int_ptr), "r"(phase_bit), "r"(ticks) : "memory");
 }
 
 TL_DEVICE void mbarrier_test_wait(uint64_t &smem_barrier, int phase_bit) {
@@ -84,7 +84,7 @@ TL_DEVICE void mbarrier_arrive(uint64_t &smem_barrier) {
   uint32_t smem_int_ptr = smem_ptr_to_uint(&smem_barrier);
   asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
                :
-               : "r"(smem_int_ptr));
+               : "r"(smem_int_ptr) : "memory");
 }
 
 TL_DEVICE void mbarrier_arrive(uint64_t &smem_barrier, int cta_id,
@@ -97,7 +97,8 @@ TL_DEVICE void mbarrier_arrive(uint64_t &smem_barrier, int cta_id,
                  "mbarrier.arrive.shared::cluster.b64  _, [remAddr32];\n\t"
                  "}"
                  :
-                 : "r"(smem_int_ptr), "r"(cta_id));
+                 : "r"(smem_int_ptr), "r"(cta_id)
+                 : "memory");
   }
 }
 

@@ -439,13 +439,21 @@ def bits_product(shape: list[PrimExpr], dtype: str) -> PrimExpr:
     per-lane width, not the full element width.  Multiply by ``lanes`` so
     that the total bit count is correct.
     """
-    if len(shape) == 0:
-        return tirx.IntImm("int32", 1)
-    result = shape[0]
-    for i in range(1, len(shape)):
-        result = result * shape[i]
     dt = DataType(dtype)
-    return result * dt.bits * dt.lanes
+    if len(shape) == 0:
+        return tirx.IntImm("int64", dt.bits * dt.lanes)
+
+    def _to_i64(x):
+        if isinstance(x, int):
+            return tirx.IntImm("int64", x)
+        if isinstance(x, tirx.IntImm):
+            return tirx.IntImm("int64", int(x.value))
+        return tirx.Cast("int64", x) if getattr(x, "dtype", None) != "int64" else x
+
+    result = _to_i64(shape[0])
+    for i in range(1, len(shape)):
+        result = result * _to_i64(shape[i])
+    return result * tirx.IntImm("int64", dt.bits * dt.lanes)
 
 
 def prim_expr_equal(lhs, rhs) -> bool:
@@ -458,9 +466,9 @@ def prim_expr_equal(lhs, rhs) -> bool:
     if isinstance(lhs, int) and isinstance(rhs, int):
         return lhs == rhs
     if isinstance(lhs, int):
-        lhs = tirx.IntImm("int32", lhs)
+        lhs = tirx.IntImm("int64" if abs(lhs) >= (1 << 31) else "int32", lhs)
     if isinstance(rhs, int):
-        rhs = tirx.IntImm("int32", rhs)
+        rhs = tirx.IntImm("int64" if abs(rhs) >= (1 << 31) else "int32", rhs)
     if ir.structural_equal(lhs, rhs):
         return True
     return tirx.analysis.expr_deep_equal(lhs, rhs)

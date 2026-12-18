@@ -204,6 +204,9 @@ TL_DEFINE_MMA_DISPATCHER(kFloat16, kFloat16, kFloat16, 16, 8, 8, false, true,
 // BF16 inputs
 TL_DEFINE_MMA_DISPATCHER(kBFloat16, kBFloat16, kFloat32, 16, 8, 16, false, true,
                          false, cute::SM80_16x8x16_F32BF16BF16F32_TN)
+// k8 variant: needed for small (8x8x8) blocked problems that pad m to 16.
+TL_DEFINE_MMA_DISPATCHER(kBFloat16, kBFloat16, kFloat32, 16, 8, 8, false, true,
+                         false, cute::SM80_16x8x8_F32BF16BF16F32_TN)
 
 // INT8 inputs (k32)
 TL_DEFINE_MMA_DISPATCHER(kInt8, kInt8, kInt32, 16, 8, 32, false, true, false,

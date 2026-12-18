@@ -310,3 +310,26 @@ class ComposedLayout(Node, Scriptable):
 def restrict(layout: Layout, region: Sequence[Range]) -> tuple[PyIntTuple, Layout]:
     offset, sublayout = _cute_ffi_api.restrict(layout, list(region))
     return to_python(offset), sublayout
+
+
+def restrict_for_descriptor(layout: Layout, region: Sequence[Range]) -> tuple[PyIntTuple, Layout, tuple[int, ...]]:
+    """``restrict`` for descriptor extraction: keep the region origin, but fall
+    back to a mode's full physical layout where the region extent does not tile
+    it cleanly.
+
+    A UMMA shared-memory descriptor has no shape field -- LBO/SBO/swizzle
+    describe the *tiling* and the operand's extents live in the MMA instruction
+    descriptor. So an operand may legally cover a region the tiling does not
+    divide (N=160 over 64-wide panels). ``restrict`` reshapes every mode to its
+    region extent, which is a CuTe composition and therefore only defined on
+    clean tilings.
+
+    Returns ``(origin_offset, tile, widened)`` where ``widened`` lists the
+    sub-mode indices that fell back to the physical layout. The fallback only
+    fires when the region starts at 0 on that mode and its extent fits; every
+    other case still raises CuTe's own precondition error. Callers must use the
+    returned tile only to read tiling parameters and carry the logical extents
+    themselves.
+    """
+    offset, sublayout, widened = _cute_ffi_api.restrict_for_descriptor(layout, list(region))
+    return to_python(offset), sublayout, tuple(int(to_python(w)) for w in widened)

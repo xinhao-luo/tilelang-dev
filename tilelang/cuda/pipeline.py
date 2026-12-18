@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from tvm import IRModule, s_tir, tirx
 from tvm.target import Target
 from tvm.tirx import PrimFunc, SBlock
@@ -228,6 +230,10 @@ def CUDAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.cuda.transform.MarkCudaSyncCalls(have_pdl(target))(mod)
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
 
+    if os.environ.get("TL_DEBUG_PRE_MERGE_IR"):
+        with open(os.environ["TL_DEBUG_PRE_MERGE_IR"], "w") as debug_file:
+            debug_file.write(mod.script(show_meta=False))
+
     # MergeSharedMemoryAllocations must be applied after SplitHostDevice
     # because the merged allocation site is at the beginning of each device function
     enable_aggressive_merge = should_enable_aggressive_merge(pass_ctx=pass_ctx, target=target)
@@ -253,6 +259,10 @@ def CUDAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     if allow_warp_specialized(pass_ctx=pass_ctx, target=target):
         mod = tilelang.cuda.transform.AnnotateWarpGroupRegAlloc()(mod)
+
+    if os.environ.get("TL_DEBUG_PRE_PACKED_IR"):
+        with open(os.environ["TL_DEBUG_PRE_PACKED_IR"], "w") as debug_file:
+            debug_file.write(mod.script(show_meta=False))
 
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)

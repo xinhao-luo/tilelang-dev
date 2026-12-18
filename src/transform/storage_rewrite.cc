@@ -1,3 +1,4 @@
+#include <numeric>
 /*
  * Licensed to the Apache Software Foundation (ASF) under one
  * or more contributor license agreements.  See the NOTICE file
@@ -148,6 +149,26 @@ public:
     }
     size_t level = scope_.size();
     const VarNode *buf = op->buffer->data.get();
+
+    // Multiple AllocBuffer nodes may share the same underlying data Var when
+    // T.view creates smaller sub-views of a larger parent allocation. Never
+    // let a strictly smaller alias overwrite a larger backing allocation.
+    if (auto it = alloc_info_.find(buf); it != alloc_info_.end()) {
+      int64_t old_elems = GetRef<AllocBuffer>(it->second.alloc)
+                              .ConstantAllocationSize()
+                              .value_or(0);
+      int64_t new_elems =
+          GetRef<AllocBuffer>(op).ConstantAllocationSize().value_or(0);
+      int64_t old_bits = old_elems * it->second.alloc->buffer->dtype.bits() *
+                         it->second.alloc->buffer->dtype.lanes();
+      int64_t new_bits =
+          new_elems * op->buffer->dtype.bits() * op->buffer->dtype.lanes();
+      if (old_bits > new_bits && new_bits > 0) {
+        it->second.level = std::min(it->second.level, level);
+        StmtExprVisitor::VisitStmt_(op);
+        return;
+      }
+    }
 
     AllocEntry entry;
     entry.alloc = op;
@@ -1583,7 +1604,11 @@ public:
       const PrimExpr last_dim_index = indices[indices.size() - 1];
       if (last_dim_index.dtype().lanes() == 1) {
         arith::ModularSet me = analyzer_.modular_set(last_dim_index);
-        var_info.scalar_read_dtype.emplace(access_dtype.with_lanes(me->coeff));
+        int64_t coeff = me->coeff;
+        if (coeff > 32767 || coeff < 0) {
+          coeff = std::gcd(coeff < 0 ? -coeff : coeff, int64_t(20160));
+        }
+        var_info.scalar_read_dtype.emplace(access_dtype.with_lanes(coeff));
         return;
       }
     }

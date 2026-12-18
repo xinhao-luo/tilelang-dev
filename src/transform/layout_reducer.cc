@@ -132,15 +132,17 @@ private:
     auto result = IRMutatorWithAnalyzer::VisitStmt_(op).as<SBlock>().value();
     // After iterating over the body, set all layout_map to block
     auto p_result = result.CopyOnWrite();
-    Map<Var, Layout> layout_map;
+    // The pre-inference form of kLayoutMap groups layouts by the buffer's data
+    // Var, with one entry per alias of that storage (see T.annotate_layout).
+    Map<Var, Array<Layout>> layout_map;
     if (auto layout_map_ref = p_result->annotations.Get(attr::kLayoutMap)) {
       if (auto maybe_layout_map =
-              layout_map_ref.value().as<Map<Var, Layout>>()) {
+              layout_map_ref.value().as<Map<Var, Array<Layout>>>()) {
         layout_map = maybe_layout_map.value();
       }
     }
     for (auto &&[k, v] : new_layout_map_)
-      layout_map.Set(k, v);
+      layout_map.Set(k, Array<Layout>{v});
     if (!layout_map.empty())
       p_result->annotations.Set(attr::kLayoutMap, layout_map);
     new_layout_map_.clear();

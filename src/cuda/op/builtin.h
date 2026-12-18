@@ -40,7 +40,24 @@ static constexpr const char *kPtxasRegisterUsageLevel =
     "tl.ptxas_register_usage_level";
 static constexpr const char *kDisableVectorize256 = "tl.disable_vectorize_256";
 static constexpr const char *kDisableWGMMA = "tl.disable_wgmma";
+/*!
+ * \brief Initialize mbarriers with a whole warp (32 lanes, lane-strided)
+ * instead of a single elected thread.  Mirrors flashinfer
+ * `flashkda_bf16_fused_m128.cu:708-762`.  Opt-in; default off.
+ */
+static constexpr const char *kBarrierInitWarpParallel =
+    "tl.barrier_init_warp_parallel";
 static constexpr const char *kDisableShuffleElect = "tl.disable_shuffle_elect";
+// Publish TMA descriptors into persistent *global* memory and pass them to the
+// kernel by pointer (FlashInfer-style), with `fence.proxy.tensormap::generic.
+// acquire` replacing `prefetch.tensormap`.  Default off: the default path keeps
+// the `__grid_constant__` by-value descriptor unchanged.
+static constexpr const char *kTMADescriptorGlobal = "tl.tma_descriptor_global";
+// threadIdx.x that issues the TensorMap acquire fences when
+// kTMADescriptorGlobal is on.  -1 (default) keeps the elected-thread guard used
+// by the prefetch path.  FlashInfer issues them from warp 8 lane 0.
+static constexpr const char *kTMADescriptorAcquireTid =
+    "tl.tma_descriptor_acquire_tid";
 static constexpr const char *kEnableLowerLDGSTG = "tl.enable_lower_ldgstg";
 static constexpr const char *kEnableLowerLDGSTGPredicated =
     "tl.enable_lower_ldgstg_predicated";
@@ -127,6 +144,18 @@ TVM_DLL const Op &create_tma_im2col_descriptor();
  *
  */
 TVM_DLL const Op &prefetch_tma_descriptor();
+
+/*!
+ * \brief tvm intrinsic for the TensorMap acquire fence.
+ *
+ * fence_proxy_tensormap_acquire(descriptor)
+ *
+ * Orders generic-proxy writes to a TensorMap that lives in mutable global
+ * memory before this CTA's tensormap-proxy reads.  It is NOT interchangeable
+ * with prefetch_tma_descriptor and is meaningless for a `__grid_constant__`
+ * descriptor passed by value.
+ */
+TVM_DLL const Op &fence_proxy_tensormap_acquire();
 
 /*!
  * \brief tvm intrinsics for loading data from global tensor descriptor to
@@ -253,6 +282,26 @@ TVM_DLL const Op &ptx_tcgen05_mma_ss();
 TVM_DLL const Op &ptx_tcgen05_mma_ts();
 
 /*!
+ * \brief tvm intrinsic for a grouped run of tcgen05 mma tensor-shared
+ * instructions: one warp election covers the whole run and the A TMEM address
+ * / B descriptor advance in registers between issues.  Mirrors flashinfer
+ * `flashkda_bf16_fused_m128.cu:1537-1595`.
+ */
+TVM_DLL const Op &ptx_tcgen05_mma_ts_group();
+
+/*!
+ * \brief Grouped tcgen05.mma SS run: one warp election for the entire (K, N)
+ * group, advancing SMEM descriptors and TMEM accumulator offset in registers.
+ */
+TVM_DLL const Op &ptx_tcgen05_mma_ss_group();
+
+/*!
+ * \brief Tiled SMEM -> TMEM copy via tcgen05.cp (128x256b, 128x128b, or
+ * 64x128b.warpx2::02_13; 1-CTA or 2-CTA).
+ */
+TVM_DLL const Op &ptx_tcgen05_cp_tile();
+
+/*!
  * \brief tvm intrinsic for tcgen05 block-scaled mma shared-shared instructions.
  */
 TVM_DLL const Op &ptx_tcgen05_mma_blockscaled_ss();
@@ -343,6 +392,23 @@ TVM_DLL const Op &pack_b8x4();
  *
  */
 TVM_DLL const Op &fence_proxy_async();
+
+/*!
+ * \brief Order a thread's tcgen05.st before any later tcgen05.mma reads it
+ *
+ * FenceViewAsyncTmemStore()
+ *
+ * Emits `tcgen05.wait::st.sync.aligned`.  Needed after writing TMEM with
+ * tcgen05.st and before an MMA that consumes those columns.
+ */
+TVM_DLL const Op &fence_view_async_tmem_store();
+
+/*!
+ * \brief Wait for this thread's prior tcgen05.ld operations to complete.
+ *
+ * Emits `tcgen05.wait::ld.sync.aligned`.
+ */
+TVM_DLL const Op &fence_view_async_tmem_load();
 
 /*!
  * \brief Indicate arrival of warp issuing TMA_STORE

@@ -177,6 +177,16 @@ std::pair<int, int> GemmWarpPolicyNode::ComputeWarpPartition(
 Stmt GemmNode::Lower(const LowerArgs &lower_args,
                      arith::Analyzer *analyzer) const {
   if (const auto f = Function::GetGlobal("tl.gemm.lower")) {
+    Range thread_bounds = lower_args.thread_bounds;
+    PrimExpr thread_index = lower_args.thread_index;
+    if (auto extent = annotations_.Get("logical_thread_extent")) {
+      auto base = annotations_.Get("logical_thread_base");
+      ICHECK(base.has_value())
+          << "logical_thread_base is required with logical_thread_extent";
+      thread_bounds = Range::FromMinExtent(
+          Downcast<PrimExpr>(base.value()),
+          Downcast<PrimExpr>(extent.value()));
+    }
     PrimExpr mbar_phase = lower_args.mbar_phase_expr;
     if (auto explicit_phase = GetAnnotatedMbarPhaseExpr(annotations_)) {
       mbar_phase = explicit_phase.value();
@@ -185,7 +195,7 @@ Stmt GemmNode::Lower(const LowerArgs &lower_args,
     // side.
     auto prim_func = Downcast<PrimFunc>(
         (*f)(GetRef<Gemm>(this), lower_args.layout_map, lower_args.target,
-             lower_args.thread_bounds, lower_args.thread_index, mbar_phase));
+             thread_bounds, thread_index, mbar_phase));
     ICHECK(prim_func->attrs.defined());
     auto global_symbol = prim_func->attrs.GetAttr<String>("global_symbol");
     ICHECK(global_symbol.has_value());
@@ -225,14 +235,23 @@ LayoutMap GemmNode::InferLayout(const LayoutInferArgs &layout_args,
     return {};
   LayoutMap results;
   if (const auto f = Function::GetGlobal("tl.gemm.infer_layout")) {
+    Range thread_bounds = layout_args.thread_bounds;
+    if (auto extent = annotations_.Get("logical_thread_extent")) {
+      auto base = annotations_.Get("logical_thread_base");
+      ICHECK(base.has_value())
+          << "logical_thread_base is required with logical_thread_extent";
+      thread_bounds = Range::FromMinExtent(
+          Downcast<PrimExpr>(base.value()),
+          Downcast<PrimExpr>(extent.value()));
+    }
     auto inferred_layouts = Downcast<LayoutMap>((*f)(
-        GetRef<Gemm>(this), layout_args.target, layout_args.thread_bounds));
+        GetRef<Gemm>(this), layout_args.target, thread_bounds));
     // For MMA instructions, skip shared buffer layouts that are already
     // inferred by a prior operator to avoid layout conflicts when the same
     // shared buffer is consumed by multiple gemm ops with different transpose
     // semantics. WGMMA/TCGEN5MMA have strict shared memory layout requirements
     // and must always set their layouts.
-    auto block_size = *as_const_int(layout_args.thread_bounds->extent);
+    auto block_size = *as_const_int(thread_bounds->extent);
     String gemm_inst = GetGemmInstructionKey(block_size, layout_args.target);
     bool reuse_existing_shared_layout =
         ResolveGemmImpl(layout_args.target)
@@ -246,7 +265,7 @@ LayoutMap GemmNode::InferLayout(const LayoutInferArgs &layout_args,
       }
       if (auto frag = layout.as<Fragment>()) {
         results.Set(buf,
-                    frag.value()->BindThreadRange(layout_args.thread_bounds));
+                    frag.value()->BindThreadRange(thread_bounds));
       } else {
         results.Set(buf, layout);
       }

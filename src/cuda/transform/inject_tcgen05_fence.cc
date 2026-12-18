@@ -97,6 +97,9 @@ bool IsTcgen05OrTmemCall(const CallNode *call) {
 
   return call->op.same_as(ptx_tcgen05_mma_ss()) ||
          call->op.same_as(ptx_tcgen05_mma_ts()) ||
+         call->op.same_as(ptx_tcgen05_mma_ts_group()) ||
+         call->op.same_as(ptx_tcgen05_mma_ss_group()) ||
+         call->op.same_as(ptx_tcgen05_cp_tile()) ||
          call->op.same_as(tcgen05_ld()) || call->op.same_as(tcgen05_st()) ||
          call->op.same_as(tcgen05_mma_arrive()) ||
          call->op.same_as(ptx_init_tensor_memory()) ||
@@ -231,12 +234,20 @@ public:
       const CallNode *call = GetEvaluateCall(stmt);
 
       if (IsSharedStorageSync(call)) {
-        if (i == 0 || !IsBeforeFenceStmt(flat_seq[i - 1])) {
+        // 原本无条件包裹每一个 shared storage sync。fence::before_thread_sync
+        // 会排空 TMEM 流水，代价不小：KDA prefill 上生成了 144 对，而手写的
+        // FlashKDA 全 kernel 只需要 1 条。改为复用规则 2/3 已有的扫描：只有
+        // 同步点两侧确实存在 tcgen05/TMEM 使用时才插，与那两条规则同口径。
+        // 序列外的 storage sync（见 VisitStmt_(EvaluateNode)）无上下文可扫，
+        // 仍保持保守。
+        if ((i == 0 || !IsBeforeFenceStmt(flat_seq[i - 1])) &&
+            HasPriorTcgen05Use(flat_seq, i)) {
           rewritten.push_back(MakeBeforeFenceStmt());
         }
         rewritten.push_back(stmt);
-        if (i + 1 >= static_cast<int>(flat_seq.size()) ||
-            !IsAfterFenceStmt(flat_seq[i + 1])) {
+        if ((i + 1 >= static_cast<int>(flat_seq.size()) ||
+             !IsAfterFenceStmt(flat_seq[i + 1])) &&
+            HasUpcomingTcgen05Use(flat_seq, i)) {
           rewritten.push_back(MakeAfterFenceStmt());
         }
         continue;

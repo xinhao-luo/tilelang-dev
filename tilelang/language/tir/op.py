@@ -721,6 +721,124 @@ def ptx_tcgen05_mma_ts(
         enable_2cta,
     )
 
+def ptx_tcgen05_mma_ts_group(
+    kind_dtype,
+    A_ptr,
+    A_offset,
+    desc_b,
+    B_offset,
+    C_ptr,
+    C_offset,
+    desc_val,
+    scale_first,
+    mask0,
+    mask1,
+    mask2,
+    mask3,
+    enable_2cta,
+    num_k,
+    a_step,
+    b_small,
+    b_big,
+    b_period,
+    enable_ws=False,
+):
+    """Grouped tcgen05.mma TS run: one warp election for the whole K run.
+
+    The A TMEM address and B descriptor advance in registers between issues
+    rather than being rebuilt per instruction, mirroring flashinfer
+    ``flashkda_bf16_fused_m128.cu:1537-1595``.  The B byte offset of atom k is
+    ``(k // b_period) * b_big + (k % b_period) * b_small``; ``scale_first`` is
+    the accumulator-scale predicate of atom 0 (later atoms always accumulate).
+    """
+    args = [
+        kind_dtype,
+        A_ptr,
+        A_offset,
+        desc_b,
+        B_offset,
+        C_ptr,
+        C_offset,
+        desc_val,
+        scale_first,
+        mask0,
+        mask1,
+        mask2,
+        mask3,
+        enable_2cta,
+        num_k,
+        a_step,
+        b_small,
+        b_big,
+        b_period,
+    ]
+    if enable_ws:
+        args.append(enable_ws)
+    return call_intrin(
+        "handle",
+        _tvm_op.Op.get("tl.ptx_tcgen05_mma_ts_group"),
+        *args,
+    )
+
+
+def ptx_tcgen05_mma_ss_group(
+    kind_dtype,
+    desc_a,
+    A_offset,
+    desc_b,
+    B_offset,
+    C_ptr,
+    C_offset,
+    desc_val,
+    scale_first,
+    mask0,
+    mask1,
+    mask2,
+    mask3,
+    enable_ws,
+    enable_2cta,
+    num_k,
+    num_n,
+    a_small,
+    a_big,
+    a_period,
+    b_small,
+    b_big,
+    b_period,
+    b_n_bytes,
+    c_n_step,
+):
+    """Grouped tcgen05.mma SS run: one warp election for the entire (K, N) group."""
+    return call_intrin(
+        "handle",
+        _tvm_op.Op.get("tl.ptx_tcgen05_mma_ss_group"),
+        kind_dtype,
+        desc_a,
+        A_offset,
+        desc_b,
+        B_offset,
+        C_ptr,
+        C_offset,
+        desc_val,
+        scale_first,
+        mask0,
+        mask1,
+        mask2,
+        mask3,
+        enable_ws,
+        enable_2cta,
+        num_k,
+        num_n,
+        a_small,
+        a_big,
+        a_period,
+        b_small,
+        b_big,
+        b_period,
+        b_n_bytes,
+        c_n_step,
+    )
+
 
 def ptx_tcgen05_mma_blockscaled_ss(
     kind_dtype,

@@ -3,6 +3,7 @@
  * \brief infer the fragment/shared memory layout
  */
 
+#include <unordered_set>
 #include "support/check.h"
 #include <tvm/ir/cast.h>
 #include <tvm/runtime/logging.h>
@@ -162,6 +163,21 @@ public:
         for (const auto &sib : siblings) {
           if (sib.same_as(src_buffer))
             continue;
+          // Storage the author declared alias-disjoint: every alias keeps the
+          // layout inference gives it on its own, and nothing propagates.
+          if (alias_disjoint_.count(src_buffer->data.get()))
+            continue;
+          // An alias the author pinned with T.annotate_layout keeps its own
+          // layout.  Aliasing exists so that one piece of storage can be
+          // reinterpreted by consumers with incompatible requirements -- a
+          // TMA-filled buffer needs its innermost box to equal the swizzle
+          // granularity, while an MMA operand over the same bytes needs a
+          // different one.  Propagating one onto the other makes that
+          // impossible to express.  That the two live ranges do not overlap is
+          // the author's guarantee, stated by annotating both; layouts inferred
+          // for un-annotated siblings still propagate and are still checked.
+          if (annotated_layout_map_.count(sib))
+            continue;
           bool shapes_equal =
               src_layout->InputShape().size() == sib->shape.size();
           if (shapes_equal) {
@@ -244,6 +260,13 @@ public:
 
         // If already in map, check if they are structurally equal
         if (!layout->IsEqual(layout_map[buffer].get())) {
+          // An explicit layout is authoritative.  Operators may infer the
+          // compact form of the same per-tile swizzle, while the annotation
+          // deliberately adds a physical stage pitch for an aliased arena.
+          // Keep the pinned map; lowering will validate whether the operator
+          // can consume its actual address map.
+          if (annotated_layout_map_.count(buffer))
+            continue;
           // Try to merge swizzle layouts if both are swizzle layouts
           const Layout &existing = layout_map[buffer];
           if (!layout.as<Fragment>() && !existing.as<Fragment>()) {
@@ -380,6 +403,12 @@ public:
     // For each storage var, if any buffer in the group has a layout,
     // propagate (reshape if needed) to the rest to ensure completeness.
     for (const auto &[var, buffers] : buffer_data_to_buffers_) {
+      // T.annotate_alias_disjoint explicitly permits several logical buffers
+      // over one storage Var to carry independent layouts.  Filling a missing
+      // sibling here would undo that contract (and can be impossible when a
+      // strided sub-buffer occupies only part of a larger arena).
+      if (alias_disjoint_.count(var.get()))
+        continue;
       // Find a representative with existing layout
       Optional<Buffer> rep;
       Optional<Layout> rep_layout;
@@ -718,24 +747,61 @@ private:
     // BufferLoad/BufferStore
     IRVisitorWithAnalyzer::VisitStmt_(op);
 
+    if (op->annotations.count(attr::kAliasDisjoint)) {
+      auto vars =
+          op->annotations.Get(attr::kAliasDisjoint)->as<Array<Var>>().value();
+      for (const auto &v : vars)
+        alias_disjoint_.insert(v.get());
+    }
+
     // After visiting, apply layouts to all collected buffers
     if (op->annotations.count(attr::kLayoutMap)) {
+      std::unordered_set<const VarNode *> exact_layout_vars;
+      if (op->annotations.count("layout_map_alias_exact")) {
+        auto exact_map = op->annotations.Get("layout_map_alias_exact")
+                             ->as<Map<Buffer, Layout>>()
+                             .value();
+        for (const auto &[buffer, layout] : exact_map) {
+          annotated_layout_map_.Set(buffer, layout);
+          exact_layout_vars.insert(buffer->data.get());
+        }
+      }
       // Check if the layout map is Map<Var, Layout>
-      auto map =
-          op->annotations.Get(attr::kLayoutMap)->as<Map<Var, Layout>>().value();
-      for (const auto &[var, layout] : map) {
+      // T.annotate_layout groups its entries by the buffer's data Var, with the
+      // layouts written for that storage collected in an Array.  A storage
+      // carries more than one layout when the kernel aliases it (T.view) and
+      // the aliases need different layouts; they are told apart by shape, and
+      // each layout then applies only to the buffer it was written for.  With a
+      // single layout the annotation keeps its original meaning and is reshaped
+      // onto every buffer sharing the storage.
+      auto map = op->annotations.Get(attr::kLayoutMap)
+                     ->as<Map<Var, Array<Layout>>>()
+                     .value();
+      for (const auto &[var, layouts] : map) {
+        if (exact_layout_vars.count(var.get()))
+          continue;
         ICHECK(buffer_data_to_buffers_.count(var))
             << "buffer " << var << " is not found in the block";
         const auto &buffers = buffer_data_to_buffers_[var];
         ICHECK(!buffers.empty()) << "buffer list for " << var << " is empty";
+        const bool per_alias = layouts.size() > 1 ||
+                               alias_disjoint_.count(var.get());
+        for (const auto &layout : layouts) {
         Optional<Buffer> anchor_buffer =
             FindLayoutAnchorBuffer(buffers, layout, &analyzer_);
+        ICHECK(!per_alias || anchor_buffer.defined())
+            << "T.annotate_layout was given " << layouts.size()
+            << " layouts for the storage of " << var
+            << ", so each one names its alias by shape; but no aliased buffer "
+               "has shape "
+            << layout->InputShape();
         int64_t anchor_bits =
             anchor_buffer.defined()
                 ? GetElementStorageBits(anchor_buffer.value()->dtype)
                 : GetElementStorageBits(buffers[0]->dtype);
-        // Apply layout to all buffers associated with this var
-        for (const auto &buffer : buffers) {
+        Array<Buffer> targets =
+            per_alias ? Array<Buffer>{anchor_buffer.value()} : buffers;
+        for (const auto &buffer : targets) {
 
           // Reshape the layout to match the buffer's shape
           // Check if shapes are structurally equal
@@ -761,6 +827,7 @@ private:
             }
           }
           annotated_layout_map_.Set(buffer, resolved_layout);
+        }
         }
       }
     }
@@ -999,6 +1066,7 @@ private:
   std::vector<std::unique_ptr<arith::Analyzer>> analyzer_vec_;
   Target target_;
   LayoutMap annotated_layout_map_;
+  std::unordered_set<const VarNode *> alias_disjoint_;
 
   std::vector<TileOperator> BackupInferList() {
     std::vector<TileOperator> back_infer_list;

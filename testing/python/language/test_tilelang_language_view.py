@@ -151,5 +151,14 @@ def test_annotated_layout_on_dtype_changing_view_compile():
     assert kernel.get_kernel_source()
 
 
+
+def test_view_large_tensor_int64_bits():
+    # Tensors larger than 256MB exceed signed int32 bit counts (2^31 - 1 bits).
+    # bits_product / prim_expr_equal must use int64 without overflowing.
+    A = tvm.tirx.decl_buffer((8, 4096, 96, 128), "bfloat16", name="A")
+    A_viewed = T.view(A, (8, 4096, 96, 2, 64))
+    assert tuple(int(d) for d in A_viewed.shape) == (8, 4096, 96, 2, 64)
+    assert A_viewed.data.same_as(A.data)
+
 if __name__ == "__main__":
     tilelang.testing.main()

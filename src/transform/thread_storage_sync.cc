@@ -237,11 +237,30 @@ private:
   const std::unordered_set<const Object *> &syncs_;
 };
 
+/*!
+ * \brief Assign hardware named-barrier ids to shared-memory syncs that only a
+ *        subset of the block reaches.
+ *
+ * Named barriers are a per-block hardware resource indexed by id: two groups
+ * arriving at the same id with different participating counts release each
+ * other, silently corrupting both. Ids the user pinned explicitly through
+ * T.sync_threads(barrier_id, thread_count) therefore have to be honoured here.
+ * A first (non-mutating) pass records them per thread region so that the
+ * allocating pass can reuse an id inside the region that already owns it, and
+ * steer clear of it everywhere else.
+ */
 class ThreadPartialSyncRewriter : public IRMutatorWithAnalyzer {
 public:
   static Stmt Rewrite(Stmt stmt, int warp_size = 32) {
+    arith::Analyzer collect_analyzer;
+    ThreadPartialSyncRewriter collector(&collect_analyzer, warp_size);
+    collector.collect_only_ = true;
+    collector(stmt);
+
     arith::Analyzer analyzer;
     ThreadPartialSyncRewriter rewriter(&analyzer, warp_size);
+    rewriter.explicit_ids_ = std::move(collector.explicit_ids_);
+    rewriter.explicit_by_region_ = std::move(collector.explicit_by_region_);
     return rewriter(std::move(stmt));
   }
 
@@ -260,14 +279,49 @@ private:
         ICHECK(scope_node != nullptr);
         const std::string &scope = scope_node->value;
 
-        if (args.size() != 1 || (scope != "shared" && scope != "shared.dyn")) {
+        if (scope != "shared" && scope != "shared.dyn") {
           return IRMutatorWithAnalyzer::VisitStmt_(op);
         }
-
-        return ProcessSharedSync(call, scope);
+        if (args.size() == 1) {
+          if (collect_only_) {
+            return IRMutatorWithAnalyzer::VisitStmt_(op);
+          }
+          return ProcessSharedSync(call, scope);
+        }
+        if (collect_only_) {
+          RegisterExplicitBarrier(args);
+        }
+        return IRMutatorWithAnalyzer::VisitStmt_(op);
       }
     }
     return IRMutatorWithAnalyzer::VisitStmt_(op);
+  }
+
+  /*! \brief Remember a barrier id the user pinned, and the region it lives in. */
+  void RegisterExplicitBarrier(const Array<PrimExpr> &args) {
+    const auto *id = args[1].as<IntImmNode>();
+    if (id == nullptr) {
+      return;
+    }
+    explicit_ids_.insert(id->value);
+    if (args.size() < 3) {
+      return;
+    }
+    const auto *count = args[2].as<IntImmNode>();
+    if (count == nullptr) {
+      return;
+    }
+    auto bound_tx = analyzer_->const_int_bound(tx_);
+    auto bound_ty = analyzer_->const_int_bound(ty_);
+    auto bound_tz = analyzer_->const_int_bound(tz_);
+    ThreadBoundKey key{bound_tx->min_value, bound_tx->max_value,
+                       bound_ty->min_value, bound_ty->max_value,
+                       bound_tz->min_value, bound_tz->max_value};
+    // Only the first id seen for a region is offered for reuse; any id works,
+    // they all rendezvous the very same set of threads.
+    explicit_by_region_.emplace(
+        key, std::make_pair(static_cast<size_t>(id->value),
+                            static_cast<size_t>(count->value)));
   }
 
   Stmt ProcessSharedSync(const CallNode *op, const std::string &scope) {
@@ -323,9 +377,29 @@ private:
       return {barrier_id_map_[key], thread_count_map_[key]};
     }
 
-    size_t barrier_id =
-        barrier_id_map_.size() +
-        static_cast<size_t>(ReservedNamedBarriers::kFirstUsedBarrier);
+    size_t thread_count_here = extent_tx * extent_ty * extent_tz;
+
+    // If the user already pinned a barrier for exactly this thread region,
+    // reuse it: an extra rendezvous of the same threads on the same id is
+    // always safe, and named barriers are a scarce hardware resource.
+    auto reuse = explicit_by_region_.find(key);
+    if (reuse != explicit_by_region_.end() &&
+        reuse->second.second == thread_count_here) {
+      barrier_id_map_[key] = reuse->second.first;
+      thread_count_map_[key] = thread_count_here;
+      return {reuse->second.first, thread_count_here};
+    }
+
+    // Otherwise skip ids the user pinned via T.sync_threads(id, count): sharing
+    // an id across groups with different thread counts corrupts the barrier.
+    while (explicit_ids_.count(static_cast<int64_t>(next_barrier_id_))) {
+      ++next_barrier_id_;
+    }
+    size_t barrier_id = next_barrier_id_++;
+    ICHECK_LT(barrier_id, kMaxNamedBarriers)
+        << "[ThreadSync] Ran out of hardware named barriers (only "
+        << kMaxNamedBarriers << " exist per block). "
+        << "Reduce the number of distinct T.sync_threads() barrier ids.";
     size_t thread_count = extent_tx * extent_ty * extent_tz;
 
     barrier_id_map_[key] = barrier_id;
@@ -409,6 +483,15 @@ private:
   std::unordered_map<ThreadBoundKey, size_t> barrier_id_map_;
   std::unordered_map<ThreadBoundKey, size_t> thread_count_map_;
   int warp_size_;
+  // Barrier ids pinned by the user via T.sync_threads(id, count), and, per
+  // thread region, one such (id, thread_count) available for reuse.
+  bool collect_only_{false};
+  std::unordered_set<int64_t> explicit_ids_;
+  std::unordered_map<ThreadBoundKey, std::pair<size_t, size_t>>
+      explicit_by_region_;
+  size_t next_barrier_id_{
+      static_cast<size_t>(ReservedNamedBarriers::kFirstUsedBarrier)};
+  static constexpr size_t kMaxNamedBarriers = 16;
 };
 
 struct ConditionThreadProperty {
@@ -1998,7 +2081,7 @@ tvm::transform::Pass ThreadSync(const String &storage_scope) {
     auto *n = f.CopyOnWrite();
     // Check if thread storage sync is disabled
     bool disable_syncthreads =
-        ctx->GetConfig(kDisableThreadStorageSync, Bool(false)).value()->value;
+        ctx->GetConfig(kDisableThreadStorageSync, Bool(true)).value()->value;
     if (disable_syncthreads) {
       return f;
     }

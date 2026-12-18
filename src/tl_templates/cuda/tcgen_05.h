@@ -20,12 +20,18 @@ TL_DEVICE void tmem_allocate(void *dst_ptr, int num_columns) {
     asm volatile(
         "tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;"
         :
-        : "r"(dst_intptr), "r"(num_columns));
+        : "r"(dst_intptr), "r"(num_columns)
+        : "memory");
   } else {
     asm volatile(
         "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
         :
-        : "r"(dst_intptr), "r"(num_columns));
+        : "r"(dst_intptr), "r"(num_columns)
+        : "memory");
+    // 分配完立即交还申请权，对齐 flashinfer
+    // `flashkda_bf16_fused_m128.cu:786`。这也是把 tcgen05.dealloc 从分配
+    // warp 挪到别的 warp（FI 由 MMA warp 释放）的前提。
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
   }
 #else
   static_assert(kDependentFalse,
@@ -38,17 +44,27 @@ template <bool use_2cta = false, bool kDependentFalse = false>
 TL_DEVICE void tmem_deallocate(uint32_t *tmem_ptr, int num_columns) {
 #if defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
   if constexpr (use_2cta) {
+    // 释放前排空本 warp 的 TMEM 读写，并声明 memory clobber：
+    // 地址是 tcgen05.alloc 写进 shared 的，不能让编译器用缓存值。
+    asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+    asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
     asm volatile("{\n\t"
                  "tcgen05.dealloc.cta_group::2.sync.aligned.b32  %0, %1; \n\t"
                  "}"
                  :
-                 : "r"(*tmem_ptr), "r"(num_columns));
+                 : "r"(*tmem_ptr), "r"(num_columns)
+                 : "memory");
   } else {
+    // 释放前排空本 warp 的 TMEM 读写，并声明 memory clobber：
+    // 地址是 tcgen05.alloc 写进 shared 的，不能让编译器用缓存值。
+    asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+    asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
     asm volatile("{\n\t"
                  "tcgen05.dealloc.cta_group::1.sync.aligned.b32  %0, %1; \n\t"
                  "}"
                  :
-                 : "r"(*tmem_ptr), "r"(num_columns));
+                 : "r"(*tmem_ptr), "r"(num_columns)
+                 : "memory");
   }
 #else
   static_assert(kDependentFalse,
@@ -175,6 +191,65 @@ TL_DEVICE uint64_t make_sf_smem_desc(void *smem_ptr) {
   desc |= static_cast<uint64_t>(1u) << 46; // version = 1
   // layout_type = 0 (SWIZZLE_NONE), base_offset = 0, lbo_mode = 0
   return desc;
+}
+
+// Tiled SMEM -> TMEM copy via tcgen05.cp (UTCCP) for general operand tiles.
+// kShape:
+//   0 -> 128x256b (4 subtiles/tile, desc_step=32, col_step=8)
+//   1 -> 128x128b (8 subtiles/tile, desc_step=16, col_step=4)
+//   2 -> 64x128b.warpx2::02_13 (8 subtiles/tile, desc_step=16, col_step=4)
+template <int kShape, bool use_2cta, int kNumTiles, int kTileSmemBytes,
+          int kTileTmemCols, int kLbo, int kSbo, int kSwizzle,
+          bool kDependentFalse = false>
+TL_DEVICE void tcgen05_cp_tile(void const *smem_ptr, uint32_t const *tmem_ptr,
+                               uint32_t tmem_col_off) {
+#if defined(TL_CUDA_ARCH_TCGEN05_ENABLED)
+  if (cute::elect_one_sync()) {
+    uint32_t dst_base = (*tmem_ptr) + tmem_col_off;
+    tl::Tcgen05SMemDescriptor desc;
+    tl::initialize_tcgen05_descriptor(desc, smem_ptr, kLbo, kSbo, 0, 0,
+                                      kSwizzle);
+    constexpr int kSubTiles = (kShape == 0) ? 4 : 8;
+    constexpr int kDescStep = (kShape == 0) ? 32 : 16;
+    constexpr int kColStep = (kShape == 0) ? 8 : 4;
+#pragma unroll
+    for (int t = 0; t < kNumTiles; ++t) {
+#pragma unroll
+      for (int sub = 0; sub < kSubTiles; ++sub) {
+        uint64_t src = uint64_t(desc + sub * kDescStep);
+        uint32_t dst = dst_base + t * kTileTmemCols + sub * kColStep;
+        if constexpr (kShape == 0 && !use_2cta) {
+          asm volatile("tcgen05.cp.cta_group::1.128x256b [%0], %1;\n"
+                       :: "r"(dst), "l"(src));
+        } else if constexpr (kShape == 0 && use_2cta) {
+          asm volatile("tcgen05.cp.cta_group::2.128x256b [%0], %1;\n"
+                       :: "r"(dst), "l"(src));
+        } else if constexpr (kShape == 1 && !use_2cta) {
+          asm volatile("tcgen05.cp.cta_group::1.128x128b [%0], %1;\n"
+                       :: "r"(dst), "l"(src));
+        } else if constexpr (kShape == 1 && use_2cta) {
+          asm volatile("tcgen05.cp.cta_group::2.128x128b [%0], %1;\n"
+                       :: "r"(dst), "l"(src));
+        } else if constexpr (kShape == 2 && !use_2cta) {
+          asm volatile(
+              "tcgen05.cp.cta_group::1.64x128b.warpx2::02_13 [%0], %1;\n"
+              :: "r"(dst), "l"(src));
+        } else if constexpr (kShape == 2 && use_2cta) {
+          asm volatile(
+              "tcgen05.cp.cta_group::2.64x128b.warpx2::02_13 [%0], %1;\n"
+              :: "r"(dst), "l"(src));
+        }
+      }
+      if constexpr (kTileSmemBytes != 0) {
+        tl::increase_descriptor_offset<int>(desc, kTileSmemBytes);
+      }
+    }
+  }
+#else
+  static_assert(kDependentFalse,
+                "tl::tcgen05_cp_tile requires sm_100a or a compatible "
+                "architecture-specific target");
+#endif
 }
 
 } // namespace tl

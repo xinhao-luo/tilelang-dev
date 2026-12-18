@@ -165,6 +165,16 @@ class GemmBase:
         return getattr(self.gemm_node, "isTcgen05", False)
 
     @property
+    def tmem_base(self):
+        """`tmem_base` annotation：预先装好 TMEM 基址的 local buffer 的 data Var。
+
+        由 `T.tcgen05_gemm(..., tmem_base=...)` 传入；为 None 时走默认的
+        「每次调用各自从 TMEM buffer 取基址」路径。
+        """
+        ann = getattr(self.gemm_node, "annotations", None)
+        return None if ann is None else ann.get("tmem_base", None)
+
+    @property
     def policy(self) -> GemmWarpPolicy:
         return getattr(self.gemm_node, "policy", None)
 

@@ -356,6 +356,26 @@ def fence_proxy_async():
     return tirx.call_intrin("handle", tirx.op.Op.get("tl.fence_proxy_async"))
 
 
+def fence_view_async_tmem_store():
+    """Order this thread's ``tcgen05.st`` before any later MMA that reads it.
+
+    Maps to ``tcgen05.wait::st.sync.aligned``. Needed between writing TMEM
+    with ``tcgen05.st`` and an MMA consuming those columns.
+
+    Returns:
+        tirx.Call: A handle to the fence operation
+    """
+    return tirx.call_intrin("handle", tirx.op.Op.get("tl.fence_view_async_tmem_store"))
+
+
+def fence_view_async_tmem_load():
+    """Wait for this thread's prior ``tcgen05.ld`` operations to complete.
+
+    Maps to ``tcgen05.wait::ld.sync.aligned``.
+    """
+    return tirx.call_intrin("handle", tirx.op.Op.get("tl.fence_view_async_tmem_load"))
+
+
 def tma_store_arrive():
     """Signal the arrival of a TMA store operation.
 
@@ -1450,6 +1470,167 @@ def _tcgen05_num_smem_chunks(smem_src, chunk_elems: int):
     if total_elems % chunk_elems != 0:
         raise ValueError(f"Packed scale-factor helpers require total extent to be a multiple of {chunk_elems}, got {total_elems}.")
     return total_elems // chunk_elems
+
+
+def _smem_region_base_ptr(smem_src):
+    """Return a T.address_of pointer to the first element of a shared Buffer/Region/Load."""
+    if isinstance(smem_src, tirx.BufferLoad):
+        return tirx.call_intrin("handle", tirx.op.Op.get("tirx.address_of"), smem_src)
+    if isinstance(smem_src, tirx.BufferRegion):
+        bl = tirx.BufferLoad(smem_src.buffer, [r.min for r in smem_src.region])
+        return tirx.call_intrin("handle", tirx.op.Op.get("tirx.address_of"), bl)
+    if isinstance(smem_src, tirx.Buffer):
+        bl = tirx.BufferLoad(smem_src, [0] * len(smem_src.shape))
+        return tirx.call_intrin("handle", tirx.op.Op.get("tirx.address_of"), bl)
+    return smem_src
+
+
+def _extract_tmem_data_and_col(tmem_ref, extra_col_offset=0):
+    """Extract (tmem_data_var, b32_col_offset) from a TMEM Buffer/Region/Load."""
+    from tilelang import tvm as _tvm
+    if isinstance(tmem_ref, tirx.Buffer):
+        return tmem_ref.data, extra_col_offset
+    if isinstance(tmem_ref, tirx.BufferRegion):
+        buf = tmem_ref.buffer
+        col = tmem_ref.region[-1].min
+        elem_bits = _tvm.DataType(buf.dtype).bits
+        b32_col = col if elem_bits == 32 else (col * elem_bits) // 32
+        return buf.data, b32_col + extra_col_offset
+    if isinstance(tmem_ref, tirx.BufferLoad):
+        buf = tmem_ref.buffer
+        col = tmem_ref.indices[-1]
+        elem_bits = _tvm.DataType(buf.dtype).bits
+        b32_col = col if elem_bits == 32 else (col * elem_bits) // 32
+        return buf.data, b32_col + extra_col_offset
+    return tmem_ref, extra_col_offset
+
+
+def tcgen05_ld(
+    tmem_src,
+    dst_local,
+    num_cols: int | None = None,
+    *,
+    col_offset=0,
+    inst_bits: int = 32,
+    pack16: bool = False,
+    fence: bool = True,
+):
+    """Explicit ``tcgen05.ld.sync.aligned.32x<inst_bits>b.x<num_cols>`` from TMEM to local registers.
+
+    ``tmem_src`` may be a TMEM BufferLoad (e.g. ``ALL_tmem[0, 384]``), BufferRegion,
+    or Buffer. ``dst_local`` may be a local Buffer, BufferRegion, or BufferLoad.
+    """
+    if isinstance(tmem_src, tirx.Buffer):
+        tmem_start = tirx.BufferLoad(tmem_src, [0, 0])
+    elif isinstance(tmem_src, tirx.BufferRegion):
+        tmem_start = tirx.BufferLoad(tmem_src.buffer, [r.min for r in tmem_src.region])
+    else:
+        tmem_start = tmem_src
+
+    if num_cols is None:
+        if isinstance(dst_local, tirx.Buffer):
+            num_cols = int(dst_local.shape[-1])
+        elif isinstance(dst_local, tirx.BufferRegion):
+            num_cols = int(dst_local.region[-1].extent)
+        else:
+            raise ValueError("tcgen05_ld requires num_cols when dst_local is a BufferLoad")
+
+    dst_ptr = _smem_region_base_ptr(dst_local)
+    return tirx.call_intrin(
+        "handle",
+        tirx.op.Op.get("tl.tcgen05_ld"),
+        tirx.IntImm("int32", int(inst_bits)),
+        tirx.IntImm("int32", int(num_cols)),
+        tirx.IntImm("bool", bool(pack16)),
+        tmem_start,
+        col_offset,
+        dst_ptr,
+        tirx.IntImm("bool", bool(fence)),
+    )
+
+
+def tcgen05_st(
+    src_local,
+    tmem_dst,
+    num_cols: int | None = None,
+    *,
+    col_offset=0,
+    inst_bits: int = 32,
+    unpack16: bool = False,
+    fence: bool = True,
+):
+    """Explicit ``tcgen05.st.sync.aligned.32x<inst_bits>b.x<num_cols>`` from local registers to TMEM."""
+    if isinstance(tmem_dst, tirx.Buffer):
+        tmem_start = tirx.BufferLoad(tmem_dst, [0, 0])
+    elif isinstance(tmem_dst, tirx.BufferRegion):
+        tmem_start = tirx.BufferLoad(tmem_dst.buffer, [r.min for r in tmem_dst.region])
+    else:
+        tmem_start = tmem_dst
+
+    if num_cols is None:
+        if isinstance(src_local, tirx.Buffer):
+            num_cols = int(src_local.shape[-1])
+        elif isinstance(src_local, tirx.BufferRegion):
+            num_cols = int(src_local.region[-1].extent)
+        else:
+            raise ValueError("tcgen05_st requires num_cols when src_local is a BufferLoad")
+
+    src_ptr = _smem_region_base_ptr(src_local)
+    return tirx.call_intrin(
+        "handle",
+        tirx.op.Op.get("tl.tcgen05_st"),
+        tirx.IntImm("int32", int(inst_bits)),
+        tirx.IntImm("int32", int(num_cols)),
+        tirx.IntImm("bool", bool(unpack16)),
+        tmem_start,
+        col_offset,
+        src_ptr,
+        tirx.IntImm("bool", bool(fence)),
+    )
+
+
+def tcgen05_cp(
+    smem_src,
+    tmem_dst,
+    tmem_col_offset=0,
+    *,
+    shape: str = "128x256b",
+    use_2cta: bool = False,
+    num_tiles: int = 1,
+    tile_smem_bytes: int = 0,
+    tile_tmem_cols: int = 32,
+    swizzle: str = "128B",
+    smem_lbo: int = 1,
+    smem_sbo: int = 64,
+):
+    """Copy one or more swizzled SMEM tiles into TMEM via ``tcgen05.cp`` (UTCCP).
+
+    Supports ``128x256b`` (Dual-GEMM K-folded Q), ``128x128b``, and
+    ``64x128b.warpx2::02_13`` in both 1-CTA and 2-CTA modes.
+    """
+    shape_map = {"128x256b": 0, "128x128b": 1, "64x128b.warpx2::02_13": 2}
+    swizzle_map = {"none": 0, "32B": 6, "64B": 4, "128B": 2}
+    if shape not in shape_map:
+        raise ValueError(f"Unsupported tcgen05_cp shape: {shape!r}")
+    if swizzle not in swizzle_map:
+        raise ValueError(f"Unsupported tcgen05_cp swizzle: {swizzle!r}")
+    smem_ptr = _smem_region_base_ptr(smem_src)
+    tmem_data, col_off = _extract_tmem_data_and_col(tmem_dst, tmem_col_offset)
+    return tirx.call_intrin(
+        "void",
+        tirx.op.Op.get("tl.ptx_tcgen05_cp_tile"),
+        smem_ptr,
+        tmem_data,
+        col_off,
+        tirx.IntImm("int32", shape_map[shape]),
+        tirx.IntImm("int32", 1 if use_2cta else 0),
+        tirx.IntImm("int32", int(num_tiles)),
+        tirx.IntImm("int32", int(tile_smem_bytes)),
+        tirx.IntImm("int32", int(tile_tmem_cols)),
+        tirx.IntImm("int32", int(smem_lbo)),
+        tirx.IntImm("int32", int(smem_sbo)),
+        tirx.IntImm("int32", swizzle_map[swizzle]),
+    )
 
 
 def tcgen05_cp_warpx4(smem_src, tmem_dst, tmem_col_offset=0, *, use_2cta: bool = False):

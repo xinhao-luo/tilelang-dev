@@ -13,6 +13,10 @@ namespace tl {
 #if (CUDA_MAJOR_VERSION >= 12)
 constexpr const char *tvm_tensormap_create_tiled =
     "__tvm_tensormap_create_tiled";
+constexpr const char *tvm_tensormap_publish_device =
+    "__tvm_tensormap_publish_device";
+constexpr const char *tvm_tensormap_publish_count =
+    "__tvm_tensormap_publish_count";
 constexpr const char *tvm_tensormap_create_im2col =
     "__tvm_tensormap_create_im2col";
 #endif // (CUDA_MAJOR_VERSION >= 12)

@@ -92,6 +92,23 @@ struct BufferVectorInfo {
   bool is_cast = false; // true for CastNode constraints (vs CallNode)
 };
 
+/*!
+ * \brief Fold a buffer's own `elem_offset` into a computed element offset.
+ *
+ * Codegen emits `base_pointer + buffer->elem_offset + indices . strides`, but
+ * the offset built from indices alone omits the `elem_offset` term.  Alignment
+ * checks done on that partial offset are therefore wrong for any aliased view
+ * (`T.view(src, ..., offset=N)`): a base of 10369 fp32 elements passes a
+ * "divisible by 4" test computed without it, and codegen then widens the
+ * access to float4 at a 4-byte-aligned address.
+ */
+PrimExpr AddBufferElemOffset(PrimExpr offset, const Buffer &buffer) {
+  if (!buffer->elem_offset.defined() || is_zero(buffer->elem_offset)) {
+    return offset;
+  }
+  return offset + cast(offset.dtype(), buffer->elem_offset);
+}
+
 Array<PrimExpr> GetBufferStrides(const Buffer &buffer) {
   if (!buffer->strides.empty()) {
     return buffer->strides;
@@ -281,6 +298,7 @@ public:
           for (size_t i = 0; i < info.indices.size(); ++i) {
             elem_offset += info.indices[i] * strides[i];
           }
+          elem_offset = AddBufferElemOffset(elem_offset, info.buffer);
           depends_on_loop_var = !IsExprInvariantInVectorBoundary(
               elem_offset, inner_for_->loop_var, vector_size_, analyzer_);
         }
@@ -337,6 +355,7 @@ public:
           for (size_t i = 0; i < info.indices.size(); ++i) {
             elem_offset += info.indices[i] * strides[i];
           }
+          elem_offset = AddBufferElemOffset(elem_offset, info.buffer);
           if (!IndicesCanVectorize(elem_offset, inner_for_->loop_var,
                                    inner_for_->extent, vector_size_,
                                    analyzer_)) {
@@ -579,6 +598,10 @@ private:
           for (size_t i = 0; i < transformed_indices.size(); ++i) {
             elem_offset += transformed_indices[i] * strides[i];
           }
+          elem_offset = AddBufferElemOffset(
+              elem_offset, obj.as<BufferLoadNode>()
+                               ? obj.as<BufferLoadNode>()->buffer
+                               : obj.as<BufferStoreNode>()->buffer);
           if (!IsExprInvariantInVectorBoundary(elem_offset,
                                                inner_for_->loop_var,
                                                target_vec_size, analyzer_)) {
@@ -592,6 +615,10 @@ private:
           for (size_t i = 0; i < transformed_indices.size(); ++i) {
             elem_offset += transformed_indices[i] * strides[i];
           }
+          elem_offset = AddBufferElemOffset(
+              elem_offset, obj.as<BufferLoadNode>()
+                               ? obj.as<BufferLoadNode>()->buffer
+                               : obj.as<BufferStoreNode>()->buffer);
           if (!IsExprInvariantInVectorBoundary(elem_offset,
                                                inner_for_->loop_var,
                                                target_vec_size, analyzer_)) {
@@ -815,6 +842,7 @@ private:
     for (size_t i = 0; i < transformed_indices.size(); ++i) {
       elem_offset += transformed_indices[i] * strides[i];
     }
+    elem_offset = AddBufferElemOffset(elem_offset, buffer);
 
     // 2. Check if current buffer_vec_size works with invariant boundary check
     // In some cases, buffer_vec_size is max (e.g. 128), but

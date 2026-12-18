@@ -106,6 +106,18 @@ def test_tcgen05_tmem_atoms_match_cutlass(
     assert actual_tile_stride == tile_stride
 
 
+@pytest.mark.parametrize("atom_n", [32, 128, 160])
+def test_tcgen05_tmem_full_datapath_arena_supports_mixed_n_slices(atom_n):
+    buffer = tvm.tirx.decl_buffer((128, 256), "float32", scope="shared.tmem")
+    layout = make_tmem_frg_c(buffer, TCGEN05Meta(128, atom_n, 16, False, False), is_ts=True).to_tilelang()
+    # All three instructions must agree on the backing arena, including
+    # addresses beyond the N=160 slice, used by the N=32 scratch GEMM.
+    for m in (0, 63, 64, 127):
+        for n in (0, 31, 127, 128, 159, 160, 191, 255):
+            assert [int(x) for x in layout.map_forward_index([m, n])] == [m, n]
+    assert [int(x) for x in layout.get_output_shape()] == [128, 256]
+
+
 def test_tcgen05_tmem_fragment_tiles_outer_m_and_n():
     buffer = tvm.tirx.decl_buffer((256, 128), "float32", scope="shared.tmem")
     fragment = make_tmem_frg(

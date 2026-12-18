@@ -3,6 +3,8 @@
  */
 
 #include "codegen_cuda.h"
+
+#include <cstdlib>
 #include "backend/common/codegen/codegen_utils.h"
 #include "support/check.h"
 #include <tvm/arith/analyzer.h>
@@ -583,7 +585,9 @@ public:
   PrimExpr threadIdx_x_ext = Integer(1);
   PrimExpr threadIdx_y_ext = Integer(1);
   PrimExpr threadIdx_z_ext = Integer(1);
-  int64_t min_blocks_per_sm = 1; // default to 1
+  // 默认 0：不发 minBlocksPerMultiprocessor，寄存器分配交给 ptxas 自己
+  // （warp-specialized kernel 再由 setmaxnreg 做运行时重分配）。
+  int64_t min_blocks_per_sm = 0;
 };
 
 class ClusterInfoExtractor : public tirx::StmtVisitor {
@@ -632,8 +636,16 @@ void CodeGenTileLangCUDA::PrintExtraAttrs(const PrimFunc &f) {
       // return
       return;
     }
-    stream << " __launch_bounds__(" << threadIdx_ext_int->value << ", "
-           << extractor.min_blocks_per_sm << ")";
+    // minBlocksPerMultiprocessor 让 ptxas 按该占用率静态配寄存器，会压掉
+    // warp-specialized kernel 用 setmaxnreg 做的运行时重分配（KDA prefill
+    // 上实测 spill 164/216 B -> 196/296 B、stack 32 -> 40 B）。默认 0 =
+    // 只发 __launch_bounds__(threads)；要施加占用率约束的 kernel 显式写
+    // T.annotate_min_blocks_per_sm(n)。
+    stream << " __launch_bounds__(" << threadIdx_ext_int->value;
+    if (extractor.min_blocks_per_sm > 0) {
+      stream << ", " << extractor.min_blocks_per_sm;
+    }
+    stream << ")";
   }
 }
 
@@ -2454,6 +2466,33 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
     this->stream << ss.str();
     this->stream << ");\n";
   };
+  // CodeGenC 的 builtin::reinterpret 发的是穿内存的 type-pun
+  // `*(T*)(&tmp)`：多一个具名临时、且是严格别名违规。CUDA 对 32/64 位标量
+  // 的位重解释有原生 intrinsic，直接发它们（形态与手写 __uint_as_float 一致）。
+  // 其余情况（向量、非 32/64 位）仍走基类。
+  if (op->op.same_as(tirx::builtin::reinterpret())) {
+    const DataType &to = op->dtype;
+    const DataType &from = op->args[0]->dtype;
+    const char *fn = nullptr;
+    if (to.lanes() == 1 && from.lanes() == 1 && to.bits() == from.bits()) {
+      if (to.is_float() && to.bits() == 32 && from.is_uint())
+        fn = "__uint_as_float";
+      else if (to.is_float() && to.bits() == 32 && from.is_int())
+        fn = "__int_as_float";
+      else if (to.is_uint() && to.bits() == 32 && from.is_float())
+        fn = "__float_as_uint";
+      else if (to.is_int() && to.bits() == 32 && from.is_float())
+        fn = "__float_as_int";
+      else if (to.is_float() && to.bits() == 64 && from.is_int())
+        fn = "__longlong_as_double";
+      else if (to.is_int() && to.bits() == 64 && from.is_float())
+        fn = "__double_as_longlong";
+    }
+    if (fn != nullptr) {
+      os << fn << "(" << this->PrintExpr(op->args[0]) << ")";
+      return;
+    }
+  }
   auto print_extern_call_expr = [&](std::ostream &os, std::string name,
                                     size_t start = 0, size_t end = 0) {
     os << name << "(";
@@ -2641,6 +2680,9 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::prefetch_tma_descriptor())) {
     need_copy_sm90_h_ = true;
     print_extern_call_stmt("tl::prefetch_tma_descriptor");
+  } else if (op->op.same_as(tl::fence_proxy_tensormap_acquire())) {
+    need_copy_sm90_h_ = true;
+    print_extern_call_stmt("tl::fence_proxy_tensormap_acquire");
   } else if (op->op.same_as(tl::tma_load())) {
     std::ostringstream ss;
     ICHECK_GE(op->args.size(), 2);
@@ -2739,7 +2781,16 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
     auto eviction_policy =
         this->eviction_policy_names_
             [op->args[op->args.size() - 1].as<IntImmNode>()->value];
-    if (eviction_policy != "EVICT_NORMAL") {
+    bool use_2cta = false;
+    if (op->annotations.count("use_2cta")) {
+      if (const auto *iv = op->annotations.Get("use_2cta")->as<IntImmNode>()) {
+        use_2cta = iv->value != 0;
+      }
+    }
+    if (use_2cta) {
+      ss << "tl::tma_load_gather4<tl::CacheHintSm90::" << eviction_policy
+         << ", true>";
+    } else if (eviction_policy != "EVICT_NORMAL") {
       ss << "tl::tma_load_gather4<tl::CacheHintSm90::" << eviction_policy
          << ">";
     } else {
@@ -2788,6 +2839,12 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::fence_proxy_async())) {
     need_barrier_h_ = true;
     print_extern_call_stmt("tl::fence_proxy_async");
+  } else if (op->op.same_as(tl::fence_view_async_tmem_store())) {
+    need_tcgen05_common_h_ = true;
+    print_extern_call_stmt("tl::fence_view_async_tmem_store");
+  } else if (op->op.same_as(tl::fence_view_async_tmem_load())) {
+    need_tcgen05_common_h_ = true;
+    print_extern_call_stmt("tl::fence_view_async_tmem_load");
   } else if (op->op.same_as(tl::tma_store_arrive())) {
     need_barrier_h_ = true;
     print_extern_call_stmt("tl::tma_store_arrive");
@@ -2845,8 +2902,45 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
     int num_mma = Downcast<IntImm>(op->args[0])->value;
     this->stream << "tl::wait_wgmma<" << std::to_string(num_mma) << ">();\n";
   } else if (op->op.same_as(tl::pack_b16())) {
-    os << "__pack_half2(" << this->PrintExpr(op->args[0]) << ", "
-       << this->PrintExpr(op->args[1]) << ")";
+    // 两个 16 位半字如果本来就是同一个 local 数组里相邻的一对（下标 k、k+1，
+    // k 为偶数），它们已经躺在同一个 32 位寄存器里。写成
+    // `__pack_half2(x[k], x[k+1])` 会让编译器先把两半各取出来再拼回去 ——
+    // 每条多两条 PRMT。stmatrix 的操作数正是这么构造的。
+    // **默认开**。环境变量 TL_PACK_B16_PEEPHOLE=0 可关掉。
+    // 只在两个半字确属同一 local 数组里对齐的相邻一对时才触发（下面的
+    // 条件逐项检查），因此对不满足的情形不改变行为。
+    bool packed_pair = false;
+    static const bool kPackB16Peephole = [] {
+      const char *e = std::getenv("TL_PACK_B16_PEEPHOLE");
+      return e == nullptr || e[0] != '0';
+    }();
+    if (kPackB16Peephole) {
+      const auto *lo = op->args[0].as<BufferLoadNode>();
+      const auto *hi = op->args[1].as<BufferLoadNode>();
+      if (lo && hi && lo->buffer.same_as(hi->buffer) &&
+          lo->indices.size() == 1 && hi->indices.size() == 1 &&
+          lo->dtype.lanes() == 1 && hi->dtype.lanes() == 1 &&
+          lo->buffer->dtype.bits() == 16 &&
+          lo->buffer->dtype == hi->buffer->dtype) {
+        // 只对寄存器数组做，shared/global 上相邻不代表可以按 32 位对齐取。
+        std::string scope = lo->buffer.scope();
+        bool is_local = scope.rfind("local", 0) == 0;
+        if (is_local) {
+          arith::Analyzer ana;
+          PrimExpr base = lo->indices[0];
+          if (ana.CanProveEqual(hi->indices[0], base + 1) &&
+              ana.CanProveEqual(FloorMod(base, 2), 0)) {
+            os << "(*(unsigned*)(&"
+               << GetBufferRef(lo->dtype, lo->buffer.get(), base) << "))";
+            packed_pair = true;
+          }
+        }
+      }
+    }
+    if (!packed_pair) {
+      os << "__pack_half2(" << this->PrintExpr(op->args[0]) << ", "
+         << this->PrintExpr(op->args[1]) << ")";
+    }
   } else if (op->op.same_as(tl::pack_b8x4())) {
     print_extern_call_expr(os, "tl::pack_b8x4");
   } else if (op->op.same_as(tl::sync_grid())) {
@@ -3742,6 +3836,69 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
     replacer.register_rule("(mask3)", mask3);
     tcgen05_call = replacer.rewrite(tcgen05_call);
     this->stream << tcgen05_call;
+  } else if (op->op.same_as(tl::ptx_tcgen05_mma_ts_group())) {
+    // Grouped TS: one election for the whole K run; A TMEM address and B
+    // descriptor advance in registers.  Mirrors flashinfer
+    // flashkda_bf16_fused_m128.cu:1537-1595.
+    ICHECK(op->args.size() == 19U || op->args.size() == 20U)
+        << "ptx_tcgen05_mma_ts_group args is " << op->args;
+    std::string kind_dtype = Downcast<StringImm>(op->args[0])->value;
+    std::string a_ref = this->PrintExpr(op->args[1]);
+    std::string A_offset = this->PrintExpr(op->args[2]);
+    std::string b_desc = this->PrintExpr(op->args[3]);
+    std::string B_offset = this->PrintExpr(op->args[4]);
+    std::string c_ref = this->PrintExpr(op->args[5]);
+    std::string c_offset = this->PrintExpr(op->args[6]);
+    PrimExpr desc_expr = op->args[7];
+    std::string scale_first = this->PrintExpr(op->args[8]);
+    std::string mask0 = this->PrintExpr(op->args[9]);
+    std::string mask1 = this->PrintExpr(op->args[10]);
+    std::string mask2 = this->PrintExpr(op->args[11]);
+    std::string mask3 = this->PrintExpr(op->args[12]);
+    bool enable_2cta = Downcast<Bool>(op->args[13])->value;
+    int num_k = static_cast<int>(Downcast<IntImm>(op->args[14])->value);
+    int a_step = static_cast<int>(Downcast<IntImm>(op->args[15])->value);
+    int b_small = static_cast<int>(Downcast<IntImm>(op->args[16])->value);
+    int b_big = static_cast<int>(Downcast<IntImm>(op->args[17])->value);
+    int b_period = static_cast<int>(Downcast<IntImm>(op->args[18])->value);
+    bool enable_ws =
+        (op->args.size() == 20U) && Downcast<Bool>(op->args[19])->value;
+
+    auto dtype_enum = tl::codegen::ptx::DTypeFromString(kind_dtype);
+    need_tcgen05mma_instruction_h_ = true;
+    this->PrintIndent();
+    std::string call =
+        "tl::tcgen05mma_ts_group<(ABType), (USE_2CTA), (NUMK), (ASTEP), "
+        "(BSMALL), (BBIG), (BPERIOD)(WS_SUFFIX)>( "
+        "(*reinterpret_cast<uint32_t*>((A))) + (A_offset), "
+        "uint64_t((desc_b) + (B_offset)), "
+        "(*reinterpret_cast<uint32_t*>((C))) + (C_offset), "
+        "(scale_first), static_cast<uint32_t>((desc_val)), (mask0), (mask1), "
+        "(mask2), (mask3));\n";
+    tl::codegen::Replacer replacer;
+    replacer.register_rule("(WS_SUFFIX)", enable_ws ? ", true" : "");
+    replacer.register_rule("(ABType)",
+                           tl::codegen::ptx::DTypeEnumToString(dtype_enum));
+    replacer.register_rule("(USE_2CTA)", enable_2cta ? "true" : "false");
+    replacer.register_rule("(NUMK)", std::to_string(num_k));
+    replacer.register_rule("(ASTEP)", std::to_string(a_step));
+    replacer.register_rule("(BSMALL)", std::to_string(b_small));
+    replacer.register_rule("(BBIG)", std::to_string(b_big));
+    replacer.register_rule("(BPERIOD)", std::to_string(b_period));
+    replacer.register_rule("(A)", a_ref);
+    replacer.register_rule("(A_offset)", A_offset);
+    replacer.register_rule("(desc_b)", b_desc);
+    replacer.register_rule("(B_offset)", B_offset);
+    replacer.register_rule("(C)", c_ref);
+    replacer.register_rule("(C_offset)", c_offset);
+    replacer.register_rule("(scale_first)", scale_first);
+    replacer.register_rule("(desc_val)", this->PrintExpr(desc_expr));
+    replacer.register_rule("(mask0)", mask0);
+    replacer.register_rule("(mask1)", mask1);
+    replacer.register_rule("(mask2)", mask2);
+    replacer.register_rule("(mask3)", mask3);
+    call = replacer.rewrite(call);
+    this->stream << call;
   } else if (op->op.same_as(tl::ptx_tcgen05_mma_blockscaled_ss())) {
     ICHECK_EQ(op->args.size(), 16U)
         << "ptx_tcgen05_mma_blockscaled_ss expects 16 arguments";
@@ -3811,6 +3968,77 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
                  << ")), "
                  << "(*reinterpret_cast<uint32_t*>(" << tmem_ptr << ")) + "
                  << tmem_col_offset << ");\n";
+  } else if (op->op.same_as(tl::ptx_tcgen05_cp_tile())) {
+    ICHECK_EQ(op->args.size(), 11U)
+        << "ptx_tcgen05_cp_tile expects 11 arguments";
+    need_tcgen05_common_h_ = true;
+    std::string smem_ptr = this->PrintExpr(op->args[0]);
+    std::string tmem_ptr = this->PrintExpr(op->args[1]);
+    std::string tmem_col = this->PrintExpr(op->args[2]);
+    int shape_id = static_cast<int>(Downcast<IntImm>(op->args[3])->value);
+    bool use_2cta = Downcast<IntImm>(op->args[4])->value != 0;
+    int num_tiles = static_cast<int>(Downcast<IntImm>(op->args[5])->value);
+    int tile_smem_bytes =
+        static_cast<int>(Downcast<IntImm>(op->args[6])->value);
+    int tile_tmem_cols =
+        static_cast<int>(Downcast<IntImm>(op->args[7])->value);
+    int lbo = static_cast<int>(Downcast<IntImm>(op->args[8])->value);
+    int sbo = static_cast<int>(Downcast<IntImm>(op->args[9])->value);
+    int swizzle = static_cast<int>(Downcast<IntImm>(op->args[10])->value);
+    this->PrintIndent();
+    this->stream << "tl::tcgen05_cp_tile<" << shape_id << ", "
+                 << (use_2cta ? "true" : "false") << ", " << num_tiles << ", "
+                 << tile_smem_bytes << ", " << tile_tmem_cols << ", " << lbo
+                 << ", " << sbo << ", " << swizzle << ">("
+                 << "reinterpret_cast<void const*>(" << smem_ptr << "), "
+                 << "reinterpret_cast<uint32_t const*>(" << tmem_ptr << "), "
+                 << "static_cast<uint32_t>(" << tmem_col << "));\n";
+  } else if (op->op.same_as(tl::ptx_tcgen05_mma_ss_group())) {
+    ICHECK_EQ(op->args.size(), 25U)
+        << "ptx_tcgen05_mma_ss_group args is " << op->args;
+    std::string kind_dtype = Downcast<StringImm>(op->args[0])->value;
+    std::string a_desc = this->PrintExpr(op->args[1]);
+    std::string A_offset = this->PrintExpr(op->args[2]);
+    std::string b_desc = this->PrintExpr(op->args[3]);
+    std::string B_offset = this->PrintExpr(op->args[4]);
+    std::string c_ref = this->PrintExpr(op->args[5]);
+    std::string c_offset = this->PrintExpr(op->args[6]);
+    PrimExpr desc_expr = op->args[7];
+    std::string scale_first = this->PrintExpr(op->args[8]);
+    std::string mask0 = this->PrintExpr(op->args[9]);
+    std::string mask1 = this->PrintExpr(op->args[10]);
+    std::string mask2 = this->PrintExpr(op->args[11]);
+    std::string mask3 = this->PrintExpr(op->args[12]);
+    bool enable_ws = Downcast<Bool>(op->args[13])->value;
+    bool enable_2cta = Downcast<Bool>(op->args[14])->value;
+    int num_k = static_cast<int>(Downcast<IntImm>(op->args[15])->value);
+    int num_n = static_cast<int>(Downcast<IntImm>(op->args[16])->value);
+    int a_small = static_cast<int>(Downcast<IntImm>(op->args[17])->value);
+    int a_big = static_cast<int>(Downcast<IntImm>(op->args[18])->value);
+    int a_period = static_cast<int>(Downcast<IntImm>(op->args[19])->value);
+    int b_small = static_cast<int>(Downcast<IntImm>(op->args[20])->value);
+    int b_big = static_cast<int>(Downcast<IntImm>(op->args[21])->value);
+    int b_period = static_cast<int>(Downcast<IntImm>(op->args[22])->value);
+    int b_n_bytes = static_cast<int>(Downcast<IntImm>(op->args[23])->value);
+    int c_n_step = static_cast<int>(Downcast<IntImm>(op->args[24])->value);
+
+    auto dtype_enum = tl::codegen::ptx::DTypeFromString(kind_dtype);
+    need_tcgen05mma_instruction_h_ = true;
+    this->PrintIndent();
+    this->stream << "tl::tcgen05mma_ss_group<"
+                 << tl::codegen::ptx::DTypeEnumToString(dtype_enum) << ", "
+                 << (enable_2cta ? "true" : "false") << ", "
+                 << (enable_ws ? "true" : "false") << ", " << num_k << ", "
+                 << num_n << ", " << a_small << ", " << a_big << ", "
+                 << a_period << ", " << b_small << ", " << b_big << ", "
+                 << b_period << ", " << b_n_bytes << ", " << c_n_step
+                 << ">(uint64_t(" << a_desc << " + " << A_offset
+                 << "), uint64_t(" << b_desc << " + " << B_offset
+                 << "), (*reinterpret_cast<uint32_t*>(" << c_ref << ")) + "
+                 << c_offset << ", " << scale_first
+                 << ", static_cast<uint32_t>(" << this->PrintExpr(desc_expr)
+                 << "), " << mask0 << ", " << mask1 << ", " << mask2 << ", "
+                 << mask3 << ");\n";
   } else if (op->op.same_as(tl::ptx_tcgen05_sf_warp_transpose())) {
     ICHECK_EQ(op->args.size(), 1U)
         << "ptx_tcgen05_sf_warp_transpose expects 1 argument";
@@ -3820,7 +4048,8 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
     this->stream << "tl::tcgen05_sf_warp_transpose(reinterpret_cast<uint32_t*>("
                  << smem_ptr << "));\n";
   } else if (op->op.same_as(tl::tcgen05_ld())) {
-    ICHECK_EQ(op->args.size(), 6U) << "tcgen05_ld expects 6 arguments";
+    ICHECK(op->args.size() == 6U || op->args.size() == 7U)
+        << "tcgen05_ld expects 6 or 7 arguments";
     need_copy_sm100_h_ = true;
     int inst_bits = Downcast<IntImm>(op->args[0])->value;
     int chunks = Downcast<IntImm>(op->args[1])->value;
@@ -3829,12 +4058,20 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
     std::string col_offset = this->PrintExpr(op->args[4]);
     std::string dst_ptr = this->PrintExpr(op->args[5]);
     this->PrintIndent();
+    // The optional 7th argument turns off the trailing
+    // tcgen05.wait::ld that the wrapper emits by default, so a loop of
+    // loads can carry a single wait at the end instead of one per issue.
+    std::string ld_fence;
+    if (op->args.size() == 7U) {
+      ld_fence = Downcast<Bool>(op->args[6])->value ? ", true" : ", false";
+    }
     this->stream << "tl::tcgen05_ld_32dp" << inst_bits << "bNx<" << chunks
-                 << ", " << (pack16 ? "true" : "false") << ">("
+                 << ", " << (pack16 ? "true" : "false") << ld_fence << ">("
                  << tmem_start_col << ", " << col_offset << ", " << dst_ptr
                  << ");\n";
   } else if (op->op.same_as(tl::tcgen05_st())) {
-    ICHECK_EQ(op->args.size(), 6U) << "tcgen05_st expects 6 arguments";
+    ICHECK(op->args.size() == 6U || op->args.size() == 7U)
+        << "tcgen05_st expects 6 or 7 arguments";
     need_copy_sm100_h_ = true;
     int inst_bits = Downcast<IntImm>(op->args[0])->value;
     int chunks = Downcast<IntImm>(op->args[1])->value;
@@ -3843,8 +4080,12 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
     std::string col_offset = this->PrintExpr(op->args[4]);
     std::string src_ptr = this->PrintExpr(op->args[5]);
     this->PrintIndent();
+    std::string st_fence;
+    if (op->args.size() == 7U) {
+      st_fence = Downcast<Bool>(op->args[6])->value ? ", true" : ", false";
+    }
     this->stream << "tl::tcgen05_st_32dp" << inst_bits << "bNx<" << chunks
-                 << ", " << (unpack16 ? "true" : "false") << ">("
+                 << ", " << (unpack16 ? "true" : "false") << st_fence << ">("
                  << tmem_start_col << ", " << col_offset << ", " << src_ptr
                  << ");\n";
   } else if (op->op.same_as(tl::tcgen05_mma_arrive())) {
@@ -5163,6 +5404,16 @@ void CodeGenTileLangCUDA::VisitStmt_(const EvaluateNode *op) {
   }
 }
 
+void CodeGenTileLangCUDA::VisitExpr_(const VarNode *op, std::ostream &os) {
+  if (auto *ptr = op->type_annotation.as<PointerTypeNode>()) {
+    if (ptr->storage_scope == "tensormap_global") {
+      os << "(*" << GetVarID(op) << ")";
+      return;
+    }
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
 void CodeGenTileLangCUDA::VisitExpr_(const RampNode *op, std::ostream &os) {
   int lanes = static_cast<int>(Downcast<IntImm>(op->lanes)->value);
   // TODO(chaofan): Comment the ramp lanes limit for now since we have
@@ -6006,6 +6257,15 @@ void CodeGenTileLangCUDA::PrintFunctionSignature(const String &function_name,
           os << ' ' << vid;
           continue;
         }
+        // TensorMap kept in mutable global memory and passed by pointer
+        // (FlashInfer-style).  Requires fence_proxy_tensormap_acquire in the
+        // kernel before any TMA use.
+        if (ptr->storage_scope == "tensormap_global") {
+          os << "const ";
+          CodeGenC::PrintType(ptr->element_type, os);
+          os << "* __restrict__ " << vid;
+          continue;
+        }
       }
 
       auto it = alloc_storage_scope_.find(v.get());
@@ -6113,6 +6373,13 @@ void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
           stream << "__grid_constant__ const ";
           CodeGenC::PrintType(ptr->element_type, stream);
           stream << ' ' << vid;
+          continue;
+        }
+        // TensorMap kept in mutable global memory and passed by pointer.
+        if (ptr->storage_scope == "tensormap_global") {
+          stream << "const ";
+          CodeGenC::PrintType(ptr->element_type, stream);
+          stream << "* __restrict__ " << vid;
           continue;
         }
       }

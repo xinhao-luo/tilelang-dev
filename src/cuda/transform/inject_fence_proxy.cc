@@ -101,6 +101,7 @@ bool IsAsyncIntrinsic(const CallNode *call) {
       call->op.same_as(tma_load_multicast()) || call->op.same_as(tma_store()) ||
       call->op.same_as(ptx_wgmma_ss()) || call->op.same_as(ptx_wgmma_rs()) ||
       call->op.same_as(ptx_tcgen05_mma_ss()) ||
+      call->op.same_as(ptx_tcgen05_mma_ss_group()) ||
       call->op.same_as(ptx_tcgen05_mma_ts())) {
     return true;
   }

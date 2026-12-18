@@ -139,6 +139,7 @@ from .symbolics import dynamic, symbolic  # noqa: F401
 from .annotations import (  # noqa: F401
     use_swizzle,
     annotate_layout,
+    annotate_alias_disjoint,
     annotate_safe_value,
     annotate_restrict_buffers,
 )
@@ -200,6 +201,7 @@ _LOCAL_EXPORTS = (
     "alloc_var",
     "allocate",
     "annotate_layout",
+    "annotate_alias_disjoint",
     "annotate_restrict_buffers",
     "annotate_safe_value",
     "any_of",

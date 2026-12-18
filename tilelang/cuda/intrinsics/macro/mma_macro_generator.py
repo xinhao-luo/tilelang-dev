@@ -372,11 +372,18 @@ class TensorCoreIntrinEmitter:
                         if a_transposed
                         else tuple(A_other) + (A_base0 + wi + row_off, A_base1 + wk + col_off)
                     )
+                    # ldmatrix 的矩阵条数由操作数在每个 lane 上占的 32 位寄存器数
+                    # 决定，不能写死：k_dim = min(256/bits, chunk)，chunk 更小时
+                    # （例如 bf16 的 m16n8k8）每 lane 只有 2 个寄存器，x4 既多搬一倍
+                    # 数据，又会写到 A_local_buf 之外。所有既有配置（bf16 k16、
+                    # fp8 k32、int4 k64、tf32 k8）算出来都还是 4，形态不变。
+                    num_a = (local_size_a * DataType(a_dtype).bits) // 32
+                    assert num_a in (1, 2, 4), f"bad ldmatrix width {num_a} for A"
                     T.ptx_ldmatrix(
                         T.bool(trans),
-                        4,
-                        T.access_ptr(A_buf[src_indices], "r", extent=8),
-                        T.access_ptr(A_local_buf[i * local_size_a], "w", extent=8),
+                        num_a,
+                        T.access_ptr(A_buf[src_indices], "r", extent=2 * num_a),
+                        T.access_ptr(A_local_buf[i * local_size_a], "w", extent=2 * num_a),
                     )
                 else:
                     for j in T.serial(local_size_a):
@@ -482,7 +489,13 @@ class TensorCoreIntrinEmitter:
                 )
 
                 if ldmatrix_available:
-                    num = 4 if replicate_b else 2
+                    # 同 A 侧：条数按每 lane 的 32 位寄存器数算，不能写死。
+                    # m16n8k8 的 B 操作数每 lane 只有 2 个 bf16 = 1 个寄存器 -> x1，
+                    # 写死 x2 会越过 B_local_buf 的末尾读写。
+                    num = (local_size_b * DataType(b_dtype).bits) // 32
+                    if replicate_b:
+                        num = max(num, 1)
+                    assert num in (1, 2, 4), f"bad ldmatrix width {num} for B"
                     row_off, col_off = get_ldmatrix_offset("B", tx, 0, stride, b_dtype, b_transposed)
                     src_indices = (
                         tuple(B_other) + (B_base0 + wi + row_off, B_base1 + wk + col_off)

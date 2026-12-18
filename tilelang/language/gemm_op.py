@@ -152,6 +152,8 @@ def gemm(
     clear_accum: bool = False,
     k_pack: int = 1,
     mbar: BarrierType | None = None,
+    thread_extent: int | None = None,
+    thread_base: tirx.PrimExpr | None = None,
 ) -> tirx.PrimExpr:
     """TileLang GEMM operator.
 
@@ -175,10 +177,22 @@ def gemm(
         k_pack (int): Numbers of packed matrix cores, for ROCm only. Defaults to 1.
         mbar (BarrierType, i.e. Buffer | BufferLoad, or Var, optional): Mbarrier in Blackwell.
             Required when this GEMM lowers to TCGEN5MMA. Defaults to None.
+        thread_extent (int, optional): Logical cooperating-thread count when
+            GEMM is nested in a larger physical thread region.
+        thread_base (PrimExpr, optional): First physical thread of that
+            logical region. Required together with ``thread_extent``.
 
     Returns:
         tirx.Call: A handle to the GEMM operation.
     """
+    if (thread_extent is None) != (thread_base is None):
+        raise ValueError("thread_extent and thread_base must be provided together")
+    annotations = None
+    if thread_extent is not None:
+        annotations = {
+            "logical_thread_extent": thread_extent,
+            "logical_thread_base": thread_base,
+        }
     return _gemm_impl(
         "tl.tileop.gemm",
         A,
@@ -191,6 +205,7 @@ def gemm(
         k_pack,
         0,
         mbar,
+        annotations,
     )
 
 
@@ -240,6 +255,7 @@ def tcgen05_gemm(
     *,
     mbar: BarrierType | None,
     use_2cta: bool = False,
+    tmem_base: tirx.Var | None = None,
 ) -> tirx.PrimExpr:
     """Explicit Blackwell TCGEN05 GEMM without an implicit wait.
 
@@ -262,6 +278,13 @@ def tcgen05_gemm(
     ann = {"is_tcgen05": 1}
     if use_2cta:
         ann["use_2cta"] = 1
+    if tmem_base is not None:
+        # TMEM 基址的复用点：codegen 发的是 `*reinterpret_cast<uint32_t*>(data)`，
+        # 把 data 换成一个已装好基址的 local，这条 deref 就退化成寄存器读，
+        # 多个 gemm 调用共用同一个值。对齐 flashinfer 的 `make_warp_uniform`
+        # （`flashkda_bf16_fused_m128.cu:1537` 前），它把 TMEM 基址常驻寄存器、
+        # 四个发射组复用。不传则完全走原路径。
+        ann["tmem_base"] = tmem_base
     return _gemm_impl(
         "tl.tileop.tcgen05_gemm",
         A,
@@ -609,3 +632,5 @@ def make_blockscaled_gemm_layout(
 
     c_buf = C_region.buffer if isinstance(C_region, tirx.BufferRegion) else C
     return emitter.make_mma_store_layout(c_buf)
+
+

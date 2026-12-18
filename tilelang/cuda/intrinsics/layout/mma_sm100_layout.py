@@ -42,6 +42,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
+from math import gcd
 
 from tvm.tirx import Buffer
 
@@ -242,6 +243,13 @@ def make_tmem_frg(
             f"TMEM buffer {buffer.name} uses CUTLASS's duplicated 2SM M64 allocation, which cannot be represented by "
             "TileLang's one-to-one Layout; materialize the duplicated A storage explicitly"
         )
+    # A full-datapath 1SM fragment maps (m, n) directly to (m, n),
+    # independently of the instruction's N.  A sliced MMA may therefore
+    # use N=160 inside a 256-column arena shared with N=32/128 MMAs.
+    # Tile the backing storage with a common divisor; the instruction
+    # metadata (and its bounds-checked operand slice) remains unchanged.
+    if num_sms == 1 and atom_m == 128 and int(buffer.shape[-2]) == 128:
+        atom_n = gcd(atom_n, int(buffer.shape[-1]))
     atom, tile_stride = make_tmem_frg_atom(num_sms, alloc_mode, atom_m, atom_n)
     return _tile_tmem_frg_atom(buffer, atom, tile_stride, atom_m, atom_n, storage_bits)
 
@@ -249,15 +257,32 @@ def make_tmem_frg(
 def make_tmem_frg_a(buffer: Buffer, meta: TCGEN05Meta) -> cute.Layout:
     """Build the exact dense TS ``FrgTypeA`` selected by CUTLASS."""
 
-    alloc_mode = TCGEN05TmemAllocMode.DUPLICATED if meta.enable_2cta else TCGEN05TmemAllocMode.NON_INTERLEAVED
     value_dtype = get_tvm_dtype(buffer.dtype)
+    value_bits = value_dtype.bits * value_dtype.lanes
+    # Explicit 128-datapath materialized TMEM A storage (e.g. Dual-GEMM 2x2
+    # K-folding or unified 128-row TMEM pool sliced at M=64) maps 1-to-1 to
+    # physical (datapath, column) coordinates.
+    if (
+        ((meta.enable_2cta and meta.atom_m_per_cta == 64) or (meta.enable_ws and meta.atom_m == 64))
+        and len(buffer.shape) >= 2
+        and int(buffer.shape[-2]) == 128
+    ):
+        return make_tmem_frg(
+            buffer,
+            1,
+            TCGEN05TmemAllocMode.NON_INTERLEAVED,
+            128,
+            meta.atom_k,
+            value_bits,
+        )
+    alloc_mode = TCGEN05TmemAllocMode.DUPLICATED if meta.enable_2cta else TCGEN05TmemAllocMode.NON_INTERLEAVED
     return make_tmem_frg(
         buffer,
         meta.num_sms,
         alloc_mode,
         meta.atom_m_per_cta,
         meta.atom_k,
-        value_dtype.bits * value_dtype.lanes,
+        value_bits,
     )
 
 
@@ -265,11 +290,11 @@ def make_tmem_frg_c(buffer: Buffer, meta: TCGEN05Meta, *, is_ts: bool) -> cute.L
     """Build the dense ``FrgTypeC`` paired with the selected instruction.
 
     Ordinary SS accumulators use the interleaved allocation; dense TS traits
-    pin CUTLASS's NonInterleaved (1SM) / Interleaved (2SM) modes; ``.ws`` SS
+    pin CUTLASS's NonInterleaved (1SM) / Interleaved (2SM) modes; ``.ws``
     instructions use the weight-stationary fragment (PTX Layouts E/G).
     """
 
-    if meta.enable_ws and not is_ts:
+    if meta.enable_ws:
         assert not meta.enable_2cta, "Weight-stationary TCGEN5MMA is 1SM-only"
         return _tile_tmem_frg_atom(
             buffer,

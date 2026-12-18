@@ -99,10 +99,22 @@ static PrimExpr SharedByteOffsetToLogicalIndexOffset(PrimExpr byte_offset,
 class AllocateCollector : public StmtExprVisitor {
 public:
   void VisitStmt_(const AllocBufferNode *op) final {
+    auto keep_largest = [&](auto &allocs) {
+      const VarNode *var = op->buffer->data.get();
+      auto it = allocs.find(var);
+      if (it == allocs.end()) {
+        allocs[var] = op;
+        return;
+      }
+      auto old_size = as_const_int(GetBufferStorageSizeBytes(it->second->buffer));
+      auto new_size = as_const_int(GetBufferStorageSizeBytes(op->buffer));
+      if (!old_size || !new_size || *new_size > *old_size)
+        allocs[var] = op;
+    };
     if (IsDynamicSharedMemory(op->buffer->data)) {
-      dyn_shmem_allocs_[op->buffer->data.get()] = op;
+      keep_largest(dyn_shmem_allocs_);
     } else if (IsStaticSharedMemory(op->buffer->data)) {
-      static_shmem_allocs_[op->buffer->data.get()] = op;
+      keep_largest(static_shmem_allocs_);
     }
     StmtExprVisitor::VisitStmt_(op);
   }
@@ -112,6 +124,43 @@ public:
   // The static mapping from the original buffer var to its allocate
   std::unordered_map<const VarNode *, const AllocBufferNode *>
       static_shmem_allocs_;
+};
+
+// Several logical buffers may share one data Var after layout lowering.  The
+// AllocBuffer selected for that Var is not necessarily the largest alias (an
+// arena owner can coexist with smaller swizzled views), so retain the maximum
+// declared storage extent independently of allocation identity.
+class AliasStorageExtentCollector : public StmtExprVisitor {
+public:
+  void Record(const Buffer &buffer) {
+    auto size = as_const_int(GetBufferStorageSizeBytes(buffer));
+    if (!size)
+      return;
+    int64_t end_bytes = *size;
+    if (buffer->elem_offset.defined()) {
+      if (auto off = as_const_int(buffer->elem_offset)) {
+        if (*off > 0) {
+          int64_t elem_bytes =
+              (buffer->dtype.bits() * buffer->dtype.lanes() + 7) / 8;
+          end_bytes += (*off) * elem_bytes;
+        }
+      }
+    }
+    auto &current = max_bytes_[buffer->data.get()];
+    current = std::max(current, end_bytes);
+  }
+
+  void VisitStmt_(const AllocBufferNode *op) final {
+    Record(op->buffer);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const DeclBufferNode *op) final {
+    Record(op->buffer);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  std::unordered_map<const VarNode *, int64_t> max_bytes_;
 };
 
 // Find a linear pattern of storage access
@@ -171,8 +220,18 @@ public:
   void VisitStmt_(const AllocBufferNode *op) final {
     size_t level = scope_.size();
     const VarNode *buf = op->buffer->data.get();
-    alloc_info_[buf].alloc = op;
-    alloc_info_[buf].level = level;
+    auto &entry = alloc_info_[buf];
+    bool replace = entry.alloc == nullptr;
+    if (!replace) {
+      auto old_size =
+          as_const_int(GetBufferStorageSizeBytes(entry.alloc->buffer));
+      auto new_size = as_const_int(GetBufferStorageSizeBytes(op->buffer));
+      replace = !old_size || !new_size || *new_size > *old_size;
+    }
+    if (replace) {
+      entry.alloc = op;
+      entry.level = level;
+    }
     StmtExprVisitor::VisitStmt_(op);
   }
 
@@ -415,8 +474,17 @@ private:
       return;
     auto scope = GetPtrStorageScope(GetRef<Var>(op));
     if (scope == "shared" || scope == "shared.dyn") {
-      // An explicit requirement recorded at lowering time is exact; keep it.
-      if (explicit_alignment_map_->count(op))
+      // An explicit requirement recorded at lowering time is exact for the
+      // op that recorded it -- but a storage reached through several aliases
+      // (T.view) has several such ops, each seeing only its own alias's
+      // layout.  A TMA over a linear alias asks for little; an MMA descriptor
+      // over a swizzled alias of the same bytes needs much more.  Honour the
+      // explicit value only as a lower bound, never as a cap.
+      int explicit_req = 0;
+      if (auto it = explicit_alignment_map_->find(op);
+          it != explicit_alignment_map_->end())
+        explicit_req = it->second;
+      if (explicit_req >= 1024)
         return;
       // TMA bulk-copy and MMA-descriptor operands have stricter shared-memory
       // alignment than ordinary shared accesses, and the exact requirement
@@ -496,6 +564,9 @@ public:
     SharedMemLinearAccessPatternFinder finder(is_dynamic,
                                               enable_aggressive_merge, verbose);
     finder(stmt);
+    AliasStorageExtentCollector extent_collector;
+    extent_collector(stmt);
+    alias_storage_max_bytes_ = std::move(extent_collector.max_bytes_);
     shmem_alignment_map_ =
         SharedMemoryAlignmentPlanner::Plan(stmt, explicit_alignments);
     if (disable_reuse) {
@@ -592,6 +663,9 @@ private:
     for (const VarNode *var : sorted_vars) {
       const AllocBufferNode *alloc = shmem_allocs_.at(var);
       PrimExpr size_expr = GetBufferStorageSizeBytes(alloc->buffer);
+      auto extent_it = alias_storage_max_bytes_.find(var);
+      if (extent_it != alias_storage_max_bytes_.end())
+        size_expr = max(size_expr, make_const(size_expr.dtype(), extent_it->second));
 
       int alignment = align_bytes_;
       auto align_it = shmem_alignment_map_.find(var);
@@ -1417,6 +1491,15 @@ private:
         info.const_size_bytes = GetBufferStorageSizeBytes(
             static_cast<int64_t>(const_size.value()), alloc->buffer->dtype);
       }
+      auto extent_it = alias_storage_max_bytes_.find(var);
+      if (extent_it != alias_storage_max_bytes_.end()) {
+        info.size_expr = max(
+            info.size_expr,
+            make_const(info.size_expr.dtype(), extent_it->second));
+        if (!info.const_size_bytes.has_value() ||
+            extent_it->second > info.const_size_bytes.value())
+          info.const_size_bytes = extent_it->second;
+      }
 
       buf_infos.push_back(std::move(info));
     }
@@ -1573,6 +1656,7 @@ private:
                       PointerType(PrimType(DataType::UInt(8)), "shared.dyn")};
   // The mapping from the original buffer var to its allocate
   std::unordered_map<const VarNode *, const AllocBufferNode *> shmem_allocs_;
+  std::unordered_map<const VarNode *, int64_t> alias_storage_max_bytes_;
   // The size of the merged buffer
   PrimExpr merged_alloc_size_{0};
   // The mapping from the original buffer var to its offset in the merged buffer
